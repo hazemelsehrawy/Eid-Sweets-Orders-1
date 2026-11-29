@@ -72193,6 +72193,8 @@ var ordersTable = pgTable(
     phoneNumber: varchar("phone_number", { length: 32 }).notNull(),
     pickupDate: date("pickup_date", { mode: "string" }).notNull(),
     pickupTime: varchar("pickup_time", { length: 32 }).notNull(),
+    deliveryMethod: varchar("delivery_method", { length: 16 }).notNull().default("pickup"),
+    deliveryAddress: text("delivery_address"),
     status: orderStatusEnum("status").notNull().default("pending"),
     notes: text("notes"),
     totalPrice: numeric("total_price", { precision: 12, scale: 2 }).notNull().default("0"),
@@ -72210,6 +72212,7 @@ var ordersTable = pgTable(
     index("orders_pickup_date_idx").on(table.pickupDate),
     index("orders_phone_number_idx").on(table.phoneNumber),
     index("orders_status_idx").on(table.status),
+    index("orders_delivery_method_idx").on(table.deliveryMethod),
     index("orders_created_at_idx").on(table.createdAt),
     index("orders_status_created_at_idx").on(table.status, table.createdAt),
     index("orders_status_pickup_date_idx").on(table.status, table.pickupDate),
@@ -79127,7 +79130,9 @@ async function ensureDatabaseSchema() {
         ADD COLUMN IF NOT EXISTS created_by varchar(32) NOT NULL DEFAULT 'guest',
         ADD COLUMN IF NOT EXISTS delivered_by_user_id varchar(64),
         ADD COLUMN IF NOT EXISTS delivered_at timestamp with time zone,
-        ADD COLUMN IF NOT EXISTS shift_id integer;
+        ADD COLUMN IF NOT EXISTS shift_id integer,
+        ADD COLUMN IF NOT EXISTS delivery_method varchar(16) NOT NULL DEFAULT 'pickup',
+        ADD COLUMN IF NOT EXISTS delivery_address text;
 
       CREATE TABLE IF NOT EXISTS staff_shifts (
         id serial PRIMARY KEY,
@@ -79158,6 +79163,7 @@ async function ensureDatabaseSchema() {
       CREATE INDEX IF NOT EXISTS orders_created_at_idx ON orders (created_at);
       CREATE INDEX IF NOT EXISTS orders_delivered_by_user_idx ON orders (delivered_by_user_id);
       CREATE INDEX IF NOT EXISTS orders_shift_id_idx ON orders (shift_id);
+      CREATE INDEX IF NOT EXISTS orders_delivery_method_idx ON orders (delivery_method);
       CREATE INDEX IF NOT EXISTS order_items_order_id_idx ON order_items (order_id);
       CREATE INDEX IF NOT EXISTS users_username_idx ON users (username);
       CREATE INDEX IF NOT EXISTS users_role_idx ON users (role);
@@ -79970,6 +79976,12 @@ function maskPhoneNumber(phone) {
   const clean = (phone || "").replace(/\D/g, "");
   if (clean.length < 7) return "***";
   return clean.slice(0, 3) + "****" + clean.slice(-4);
+}
+function maskDeliveryAddress(address) {
+  const trimmed = (address || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= 6) return "***";
+  return trimmed.slice(0, Math.min(12, Math.floor(trimmed.length / 2))) + "***";
 }
 function parseDepositAmount(val) {
   if (val === null || val === void 0) return 0;
@@ -81067,7 +81079,13 @@ var HardenedCreateOrderBody = CreateOrderBody.extend({
   customerName: external_exports.string().trim().min(2).max(160),
   phoneNumber: external_exports.string().trim().min(7).max(32),
   pickupTime: external_exports.string().trim().min(1).max(32),
+  deliveryMethod: external_exports.enum(["pickup", "delivery"]).default("pickup"),
+  deliveryAddress: external_exports.string().max(300).nullish(),
   notes: external_exports.string().max(500).optional()
+});
+var HardenedUpdateOrderBody = UpdateOrderBody.extend({
+  deliveryMethod: external_exports.enum(["pickup", "delivery"]).optional(),
+  deliveryAddress: external_exports.string().max(300).nullish()
 });
 router2.get("/security/form-token", (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
@@ -81768,6 +81786,9 @@ async function listOrderRecords(filters) {
       if (filters.status) {
         conditions.push(eq(ordersTable.status, filters.status));
       }
+      if (filters.deliveryMethod) {
+        conditions.push(eq(ordersTable.deliveryMethod, filters.deliveryMethod));
+      }
       if (filters.date) {
         conditions.push(eq(ordersTable.pickupDate, filters.date));
       }
@@ -81777,7 +81798,8 @@ async function listOrderRecords(filters) {
           or(
             ilike(ordersTable.customerName, `%${clean}%`),
             ilike(ordersTable.phoneNumber, `%${clean}%`),
-            ilike(ordersTable.orderNumber, `%${clean}%`)
+            ilike(ordersTable.orderNumber, `%${clean}%`),
+            ilike(ordersTable.deliveryAddress, `%${clean}%`)
           )
         );
       }
@@ -81808,6 +81830,8 @@ async function listOrderRecords(filters) {
         phoneNumber: order.phoneNumber,
         pickupDate: order.pickupDate,
         pickupTime: order.pickupTime,
+        deliveryMethod: order.deliveryMethod === "delivery" ? "delivery" : "pickup",
+        deliveryAddress: order.deliveryAddress ?? null,
         status: order.status,
         notes: order.notes,
         totalPrice: numberValue(order.totalPrice),
@@ -81826,10 +81850,11 @@ async function listOrderRecords(filters) {
   return fallbackOrders.filter((order) => {
     if (filters.id !== void 0 && order.id !== filters.id) return false;
     if (filters.status && order.status !== filters.status) return false;
+    if (filters.deliveryMethod && (order.deliveryMethod || "pickup") !== filters.deliveryMethod) return false;
     if (filters.date && order.pickupDate !== filters.date) return false;
     if (filters.search) {
       const s2 = filters.search.toLowerCase();
-      if (!order.customerName.toLowerCase().includes(s2) && !order.phoneNumber.includes(s2) && !order.orderNumber.toLowerCase().includes(s2)) {
+      if (!order.customerName.toLowerCase().includes(s2) && !order.phoneNumber.includes(s2) && !order.orderNumber.toLowerCase().includes(s2) && !(order.deliveryAddress || "").toLowerCase().includes(s2)) {
         return false;
       }
     }
@@ -81840,8 +81865,10 @@ router2.get("/orders", requirePermission(["orders", "inventory"]), async (req, r
   try {
     const rawSearch = typeof req.query.search === "string" ? sanitizeTextInput(req.query.search, 100) : void 0;
     const rawDate = typeof req.query.date === "string" ? sanitizeTextInput(req.query.date, 32) : void 0;
+    const rawDeliveryMethod = req.query.deliveryMethod === "delivery" || req.query.deliveryMethod === "pickup" ? req.query.deliveryMethod : void 0;
     const orders = await listOrderRecords({
       status: typeof req.query.status === "string" ? req.query.status : void 0,
+      deliveryMethod: rawDeliveryMethod,
       date: rawDate || void 0,
       search: rawSearch || void 0,
       timeframe: typeof req.query.timeframe === "string" ? req.query.timeframe : void 0,
@@ -81982,11 +82009,21 @@ router2.post("/orders", async (req, res, next) => {
       return;
     }
     const parsedInput = HardenedCreateOrderBody.parse(req.body);
+    const deliveryMethod = parsedInput.deliveryMethod === "delivery" ? "delivery" : "pickup";
+    const deliveryAddress = deliveryMethod === "delivery" ? sanitizeTextInput(parsedInput.deliveryAddress ?? "", 300, { allowNewlines: true }) : null;
+    if (deliveryMethod === "delivery" && (!deliveryAddress || deliveryAddress.length < 5)) {
+      res.status(400).json({
+        error: "\u064A\u0631\u062C\u0649 \u0625\u062F\u062E\u0627\u0644 \u0639\u0646\u0648\u0627\u0646 \u0627\u0644\u062A\u0648\u0635\u064A\u0644 \u0628\u0627\u0644\u062A\u0641\u0635\u064A\u0644 (5 \u0623\u062D\u0631\u0641 \u0639\u0644\u0649 \u0627\u0644\u0623\u0642\u0644)"
+      });
+      return;
+    }
     const input = {
       ...parsedInput,
       customerName: sanitizeTextInput(parsedInput.customerName, 160),
       phoneNumber: sanitizeTextInput(parsedInput.phoneNumber, 32),
       pickupTime: sanitizeTextInput(parsedInput.pickupTime, 32),
+      deliveryMethod,
+      deliveryAddress,
       notes: parsedInput.notes !== void 0 ? sanitizeTextInput(parsedInput.notes, 500, { allowNewlines: true }) : void 0
     };
     const effectiveCreatedBy = isAuthenticatedStaff && input.createdBy === "admin" ? "admin" : "guest";
@@ -82086,6 +82123,8 @@ router2.post("/orders", async (req, res, next) => {
             phoneNumber: input.phoneNumber,
             pickupDate: toDateString(input.pickupDate),
             pickupTime: input.pickupTime,
+            deliveryMethod: input.deliveryMethod,
+            deliveryAddress: input.deliveryAddress,
             status: initialStatus,
             notes: input.notes || null,
             totalPrice: totalPrice.toFixed(2),
@@ -82173,6 +82212,8 @@ router2.post("/orders", async (req, res, next) => {
       phoneNumber: input.phoneNumber,
       pickupDate: toDateString(input.pickupDate),
       pickupTime: input.pickupTime,
+      deliveryMethod: input.deliveryMethod,
+      deliveryAddress: input.deliveryAddress,
       status: initialStatus,
       notes: input.notes,
       totalPrice: memTotalPrice,
@@ -82253,6 +82294,8 @@ router2.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, 
               phoneNumber: maskPhoneNumber(order.phoneNumber),
               pickupDate: order.pickupDate,
               pickupTime: order.pickupTime,
+              deliveryMethod: order.deliveryMethod === "delivery" ? "delivery" : "pickup",
+              deliveryAddress: order.deliveryMethod === "delivery" ? maskDeliveryAddress(order.deliveryAddress) : null,
               status: order.status,
               notes: "",
               totalPrice: numberValue(order.totalPrice),
@@ -82283,6 +82326,8 @@ router2.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, 
         ...order,
         customerName: maskCustomerName(order.customerName),
         phoneNumber: maskPhoneNumber(order.phoneNumber),
+        deliveryMethod: order.deliveryMethod === "delivery" ? "delivery" : "pickup",
+        deliveryAddress: order.deliveryMethod === "delivery" ? maskDeliveryAddress(order.deliveryAddress) : null,
         notes: ""
       }))
     );
@@ -82299,12 +82344,14 @@ router2.get("/orders/export", requirePermission("orders"), async (req, res, next
     const orders = await listOrderRecords({ limit: 5e3 });
     const filtered = orders.filter((order) => new Date(order.createdAt) >= start);
     const lines = [
-      ["\u0631\u0642\u0645 \u0627\u0644\u0637\u0644\u0628", "\u0627\u0644\u0627\u0633\u0645", "\u0627\u0644\u0645\u0648\u0628\u0627\u064A\u0644", "\u0627\u0644\u0627\u0633\u062A\u0644\u0627\u0645", "\u0627\u0644\u062D\u0627\u0644\u0629", "\u0627\u0644\u0625\u062C\u0645\u0627\u0644\u064A", "\u0627\u0644\u0639\u0631\u0628\u0648\u0646", "\u0627\u0644\u0645\u062A\u0628\u0642\u064A", "\u0637\u0631\u064A\u0642\u0629 \u0627\u0644\u062F\u0641\u0639", "\u062D\u0627\u0644\u0629 \u0627\u0644\u062F\u0641\u0639"].join(","),
+      ["\u0631\u0642\u0645 \u0627\u0644\u0637\u0644\u0628", "\u0627\u0644\u0627\u0633\u0645", "\u0627\u0644\u0645\u0648\u0628\u0627\u064A\u0644", "\u0637\u0631\u064A\u0642\u0629 \u0627\u0644\u0627\u0633\u062A\u0644\u0627\u0645", "\u0639\u0646\u0648\u0627\u0646 \u0627\u0644\u062A\u0648\u0635\u064A\u0644", "\u0627\u0644\u0645\u0648\u0639\u062F", "\u0627\u0644\u062D\u0627\u0644\u0629", "\u0627\u0644\u0625\u062C\u0645\u0627\u0644\u064A", "\u0627\u0644\u0639\u0631\u0628\u0648\u0646", "\u0627\u0644\u0645\u062A\u0628\u0642\u064A", "\u0637\u0631\u064A\u0642\u0629 \u0627\u0644\u062F\u0641\u0639", "\u062D\u0627\u0644\u0629 \u0627\u0644\u062F\u0641\u0639"].join(","),
       ...filtered.map(
         (order) => [
           sanitizeCsvCell(order.orderNumber),
           sanitizeCsvCell(order.customerName),
           sanitizeCsvCell(order.phoneNumber),
+          sanitizeCsvCell(order.deliveryMethod === "delivery" ? "\u062A\u0648\u0635\u064A\u0644 \u0644\u0644\u0645\u0646\u0632\u0644" : "\u0627\u0633\u062A\u0644\u0627\u0645 \u0645\u0646 \u0627\u0644\u0645\u062D\u0644"),
+          sanitizeCsvCell(order.deliveryMethod === "delivery" ? order.deliveryAddress || "" : ""),
           sanitizeCsvCell(`${order.pickupDate} ${order.pickupTime}`),
           sanitizeCsvCell(order.status),
           sanitizeCsvCell(order.totalPrice),
@@ -82459,6 +82506,10 @@ router2.post("/orders/bulk-status", requirePermission("orders"), async (req, res
           res.status(409).json({ error: err.message });
           return;
         }
+        if (err instanceof OrderValidationError) {
+          res.status(400).json({ error: err.message });
+          return;
+        }
         if (err instanceof OverrideForbiddenError) {
           res.status(403).json({ error: err.message, code: err.code });
           return;
@@ -82549,7 +82600,7 @@ router2.patch("/orders/:orderId", requirePermission("orders"), async (req, res, 
       res.status(400).json({ error: "\u0631\u0642\u0645 \u0627\u0644\u0637\u0644\u0628 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" });
       return;
     }
-    const input = UpdateOrderBody.parse(req.body);
+    const input = HardenedUpdateOrderBody.parse(req.body);
     const { overridePassword, overrideReason } = extractOverrideInputs(req);
     const authUser = await getAuthenticatedUser(req);
     const actorLabel = authUser?.username || authUser?.firstName || "staff";
@@ -82560,15 +82611,29 @@ router2.patch("/orders/:orderId", requirePermission("orders"), async (req, res, 
       try {
         await ensureDatabaseSchema();
         const orderPatch = {};
-        if (input.customerName !== void 0) orderPatch.customerName = input.customerName;
-        if (input.phoneNumber !== void 0) orderPatch.phoneNumber = input.phoneNumber;
+        if (input.customerName !== void 0) orderPatch.customerName = sanitizeTextInput(input.customerName, 160);
+        if (input.phoneNumber !== void 0) orderPatch.phoneNumber = sanitizeTextInput(input.phoneNumber, 32);
         if (input.pickupDate !== void 0) orderPatch.pickupDate = toDateString(input.pickupDate);
-        if (input.pickupTime !== void 0) orderPatch.pickupTime = input.pickupTime;
-        if (input.notes !== void 0) orderPatch.notes = input.notes;
+        if (input.pickupTime !== void 0) orderPatch.pickupTime = sanitizeTextInput(input.pickupTime, 32);
+        if (input.notes !== void 0) orderPatch.notes = sanitizeTextInput(input.notes, 500, { allowNewlines: true });
         if (input.status !== void 0) orderPatch.status = input.status;
         const updated = await db.transaction(async (tx) => {
           const [existingOrder] = await tx.select().from(ordersTable).where(eq(ordersTable.id, orderId)).limit(1).for("update");
           if (!existingOrder) return null;
+          if (input.deliveryMethod !== void 0 || input.deliveryAddress !== void 0) {
+            const nextMethod = input.deliveryMethod ?? (existingOrder.deliveryMethod === "delivery" ? "delivery" : "pickup");
+            if (nextMethod === "pickup") {
+              orderPatch.deliveryMethod = "pickup";
+              orderPatch.deliveryAddress = null;
+            } else {
+              const nextAddr = input.deliveryAddress !== void 0 ? sanitizeTextInput(input.deliveryAddress ?? "", 300, { allowNewlines: true }) : sanitizeTextInput(existingOrder.deliveryAddress ?? "", 300, { allowNewlines: true });
+              if (!nextAddr || nextAddr.length < 5) {
+                throw new OrderValidationError("\u064A\u0631\u062C\u0649 \u0625\u062F\u062E\u0627\u0644 \u0639\u0646\u0648\u0627\u0646 \u0627\u0644\u062A\u0648\u0635\u064A\u0644 \u0628\u0627\u0644\u062A\u0641\u0635\u064A\u0644 (5 \u0623\u062D\u0631\u0641 \u0639\u0644\u0649 \u0627\u0644\u0623\u0642\u0644)");
+              }
+              orderPatch.deliveryMethod = "delivery";
+              orderPatch.deliveryAddress = nextAddr;
+            }
+          }
           if (existingOrder.status === "delivered" && nonOwnerActor) {
             await assertCollectedOrderOverride(req, authUser, overridePassword, tx);
             orderPatch.notes = appendOverrideAuditNote(
@@ -82679,6 +82744,10 @@ router2.patch("/orders/:orderId", requirePermission("orders"), async (req, res, 
           res.status(409).json({ error: err.message });
           return;
         }
+        if (err instanceof OrderValidationError) {
+          res.status(400).json({ error: err.message });
+          return;
+        }
         if (err instanceof OverrideForbiddenError) {
           res.status(403).json({ error: err.message, code: err.code });
           return;
@@ -82714,6 +82783,21 @@ router2.patch("/orders/:orderId", requirePermission("orders"), async (req, res, 
           return;
         }
         throw err;
+      }
+    }
+    if (input.deliveryMethod !== void 0 || input.deliveryAddress !== void 0) {
+      const nextMethod = input.deliveryMethod ?? (order.deliveryMethod === "delivery" ? "delivery" : "pickup");
+      if (nextMethod === "pickup") {
+        input.deliveryMethod = "pickup";
+        input.deliveryAddress = null;
+      } else {
+        const nextAddr = input.deliveryAddress !== void 0 ? sanitizeTextInput(input.deliveryAddress ?? "", 300, { allowNewlines: true }) : sanitizeTextInput(order.deliveryAddress ?? "", 300, { allowNewlines: true });
+        if (!nextAddr || nextAddr.length < 5) {
+          res.status(400).json({ error: "\u064A\u0631\u062C\u0649 \u0625\u062F\u062E\u0627\u0644 \u0639\u0646\u0648\u0627\u0646 \u0627\u0644\u062A\u0648\u0635\u064A\u0644 \u0628\u0627\u0644\u062A\u0641\u0635\u064A\u0644 (5 \u0623\u062D\u0631\u0641 \u0639\u0644\u0649 \u0627\u0644\u0623\u0642\u0644)" });
+          return;
+        }
+        input.deliveryMethod = "delivery";
+        input.deliveryAddress = nextAddr;
       }
     }
     const prevStatus = order.status;

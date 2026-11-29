@@ -42,6 +42,13 @@ export function maskPhoneNumber(phone: string): string {
   return clean.slice(0, 3) + "****" + clean.slice(-4);
 }
 
+export function maskDeliveryAddress(address: string | null | undefined): string {
+  const trimmed = (address || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= 6) return "***";
+  return trimmed.slice(0, Math.min(12, Math.floor(trimmed.length / 2))) + "***";
+}
+
 export function parseDepositAmount(val: unknown): number {
   if (val === null || val === undefined) return 0;
   if (typeof val === "number") return isNaN(val) || val < 0 ? 0 : val;
@@ -105,6 +112,8 @@ export interface FallbackOrder {
   phoneNumber: string;
   pickupDate: string;
   pickupTime: string;
+  deliveryMethod: "pickup" | "delivery";
+  deliveryAddress?: string | null;
   status: "pending" | "accepted" | "rejected" | "preparing" | "ready" | "delivered";
   notes?: string;
   totalPrice: number;

@@ -134,7 +134,9 @@ export async function ensureDatabaseSchema(): Promise<void> {
         ADD COLUMN IF NOT EXISTS created_by varchar(32) NOT NULL DEFAULT 'guest',
         ADD COLUMN IF NOT EXISTS delivered_by_user_id varchar(64),
         ADD COLUMN IF NOT EXISTS delivered_at timestamp with time zone,
-        ADD COLUMN IF NOT EXISTS shift_id integer;
+        ADD COLUMN IF NOT EXISTS shift_id integer,
+        ADD COLUMN IF NOT EXISTS delivery_method varchar(16) NOT NULL DEFAULT 'pickup',
+        ADD COLUMN IF NOT EXISTS delivery_address text;
 
       CREATE TABLE IF NOT EXISTS staff_shifts (
         id serial PRIMARY KEY,
@@ -165,6 +167,7 @@ export async function ensureDatabaseSchema(): Promise<void> {
       CREATE INDEX IF NOT EXISTS orders_created_at_idx ON orders (created_at);
       CREATE INDEX IF NOT EXISTS orders_delivered_by_user_idx ON orders (delivered_by_user_id);
       CREATE INDEX IF NOT EXISTS orders_shift_id_idx ON orders (shift_id);
+      CREATE INDEX IF NOT EXISTS orders_delivery_method_idx ON orders (delivery_method);
       CREATE INDEX IF NOT EXISTS order_items_order_id_idx ON order_items (order_id);
       CREATE INDEX IF NOT EXISTS users_username_idx ON users (username);
       CREATE INDEX IF NOT EXISTS users_role_idx ON users (role);

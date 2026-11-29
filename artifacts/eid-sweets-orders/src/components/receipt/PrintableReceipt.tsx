@@ -93,12 +93,13 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
 
   // POS-08: Formatted sequence for POS tickets
   const isPosTicket = /^\d{3}(-\d+)?$/.test(order.orderNumber);
+  const isDelivery = order.deliveryMethod === 'delivery';
 
   const receiptContent = (
     <article className="print-receipt" dir="rtl" data-testid="printable-receipt">
       <div className="receipt-header">
         <h1>حلويات فتوح</h1>
-        <p>إيصال حجز واستلام طلب</p>
+        <p>{isDelivery ? 'إيصال طلب توصيل للمنزل' : 'إيصال حجز واستلام طلب'}</p>
       </div>
       <div className="receipt-meta">
         <div>
@@ -112,6 +113,10 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
       </div>
       <div className="receipt-customer">
         <div className="receipt-customer-row">
+          <span>طريقة الاستلام:</span>
+          <strong>{isDelivery ? '🚚 توصيل للمنزل' : '🏪 استلام من المحل'}</strong>
+        </div>
+        <div className="receipt-customer-row">
           <span>العميل:</span>
           <strong>{order.customerName}</strong>
         </div>
@@ -120,11 +125,26 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
           <strong dir="ltr">{order.phoneNumber}</strong>
         </div>
         <div className="receipt-customer-row">
-          <span>موعد الاستلام:</span>
+          <span>{isDelivery ? 'موعد التوصيل:' : 'موعد الاستلام:'}</span>
           <strong dir="rtl" className="text-right">
             {formatDualDate(order.pickupDate, 'ar')} — {order.pickupTime}
           </strong>
         </div>
+        {isDelivery && order.deliveryAddress && (
+          <div
+            data-testid="receipt-delivery-address"
+            style={{
+              marginTop: '6px',
+              padding: '6px 8px',
+              border: '1.5px solid #000',
+              borderRadius: '4px',
+              textAlign: 'right',
+            }}
+          >
+            <strong style={{ display: 'block', marginBottom: '2px' }}>عنوان التوصيل:</strong>
+            <span>{order.deliveryAddress}</span>
+          </div>
+        )}
       </div>
       <table>
         <thead>

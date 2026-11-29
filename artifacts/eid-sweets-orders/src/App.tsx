@@ -78,8 +78,10 @@ import {
   ShieldCheck,
   ShoppingBag,
   Sparkles,
+  Store,
   Trash2,
   TrendingUp,
+  Truck,
   Upload,
   User,
   UserCheck,
@@ -804,6 +806,8 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
   const [search, setSearch] = useState('');
   const [filterUnit, setFilterUnit] = useState<'all' | 'kilo' | 'box' | 'piece'>('all');
   const [cart, setCart] = useState<Record<string, number>>({});
+  const [deliveryMethod, setDeliveryMethod] = useState<'pickup' | 'delivery'>('pickup');
+  const [deliveryAddress, setDeliveryAddress] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'instapay' | 'card' | 'vodafone_cash'>('cash');
   const [receivedCash, setReceivedCash] = useState('');
@@ -830,6 +834,8 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
       setLastCompletedOrder(null);
       setMobilePosTab('catalog');
       setPrintingOrder(null);
+      setDeliveryMethod('pickup');
+      setDeliveryAddress('');
     }
   }, [isOpen]);
 
@@ -914,6 +920,10 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
 
   const handleCheckout = async () => {
     if (cartLines.length === 0 || createOrder.isPending) return;
+    if (deliveryMethod === 'delivery' && deliveryAddress.trim().length < 5) {
+      alert(language === 'ar' ? 'يرجى إدخال عنوان التوصيل بالتفصيل (5 أحرف على الأقل).' : 'Please enter a detailed delivery address (at least 5 characters).');
+      return;
+    }
     const finalPhone = customerPhone.trim() || '01000000000';
     const todayStr = getTodayCairo();
 
@@ -929,7 +939,9 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
           customerName: 'عميل مباشر',
           phoneNumber: finalPhone,
           pickupDate: todayStr,
-          pickupTime: 'استلام فوري (كاشير)',
+          pickupTime: deliveryMethod === 'delivery' ? 'توصيل فوري (كاشير)' : 'استلام فوري (كاشير)',
+          deliveryMethod,
+          deliveryAddress: deliveryMethod === 'delivery' ? deliveryAddress.trim() : null,
           paymentMethod,
           paymentStatus: 'paid',
           depositAmount: totalPrice,
@@ -960,6 +972,8 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
       setPrintingOrder(result);
       setCart({});
       setReceivedCash('');
+      setDeliveryMethod('pickup');
+      setDeliveryAddress('');
       setTimeout(() => {
         window.print();
       }, 100);
@@ -1369,6 +1383,52 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                     </span>
                   </div>
 
+                  {/* Fulfillment Toggle (Pickup vs Delivery) */}
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="pos-fulfillment-pickup"
+                        onClick={() => {
+                          setDeliveryMethod('pickup');
+                          setDeliveryAddress('');
+                        }}
+                        className={`flex items-center justify-center gap-1.5 rounded-xl border py-1.5 px-2 text-[11px] font-bold transition-all ${
+                          deliveryMethod === 'pickup'
+                            ? 'border-primary bg-primary text-primary-foreground shadow-xs'
+                            : 'border-border bg-muted/60 text-muted-foreground hover:bg-muted'
+                        }`}
+                      >
+                        <Store size={12} />
+                        <span>{t('storePickup')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="pos-fulfillment-delivery"
+                        onClick={() => setDeliveryMethod('delivery')}
+                        className={`flex items-center justify-center gap-1.5 rounded-xl border py-1.5 px-2 text-[11px] font-bold transition-all ${
+                          deliveryMethod === 'delivery'
+                            ? 'border-amber-600 bg-amber-600 text-white shadow-xs'
+                            : 'border-border bg-muted/60 text-muted-foreground hover:bg-muted'
+                        }`}
+                      >
+                        <Truck size={12} />
+                        <span>{t('homeDelivery')}</span>
+                      </button>
+                    </div>
+                    {deliveryMethod === 'delivery' && (
+                      <textarea
+                        data-testid="pos-delivery-address-input"
+                        rows={2}
+                        maxLength={300}
+                        value={deliveryAddress}
+                        onChange={(e) => setDeliveryAddress(e.target.value)}
+                        placeholder={t('deliveryAddressPlaceholder')}
+                        className="w-full resize-none rounded-xl bg-muted px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-primary/40"
+                      />
+                    )}
+                  </div>
+
                   {/* Customer Phone & Shortcut */}
                   <div>
                     <div className="flex items-center justify-between mb-1">
@@ -1479,7 +1539,11 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                     type="button"
                     data-testid="pos-checkout-btn"
                     onClick={handleCheckout}
-                    disabled={cartLines.length === 0 || createOrder.isPending}
+                    disabled={
+                      cartLines.length === 0 ||
+                      createOrder.isPending ||
+                      (deliveryMethod === 'delivery' && deliveryAddress.trim().length < 5)
+                    }
                     className="w-full flex items-center justify-center gap-2 rounded-xl bg-primary py-3 text-sm font-bold text-primary-foreground shadow-md hover:bg-primary/90 transition-all active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none"
                   >
                     {createOrder.isPending ? (
@@ -2298,6 +2362,8 @@ function HomePage() {
     date: getCairoDateInfo(0).iso,
     time: '11:00',
     notes: '',
+    deliveryMethod: 'pickup' as 'pickup' | 'delivery',
+    deliveryAddress: '',
   }));
   const activeCategories = Array.isArray(categoriesQuery.data)
     ? categoriesQuery.data.filter((category) => category.isActive !== false)
@@ -2342,6 +2408,9 @@ function HomePage() {
     phoneNumber: customer.phone,
     pickupDate: customer.date,
     pickupTime: customer.time,
+    deliveryMethod: customer.deliveryMethod,
+    deliveryAddress:
+      customer.deliveryMethod === 'delivery' ? customer.deliveryAddress.trim() : null,
     notes: customer.notes || undefined,
     createdBy: 'guest' as const,
     items: cartLines.map((line) => ({
@@ -2379,7 +2448,15 @@ function HomePage() {
 
   const resetOrder = () => {
     setCart({});
-    setCustomer({ name: '', phone: '', date: getCairoDateInfo(0).iso, time: '11:00', notes: '' });
+    setCustomer({
+      name: '',
+      phone: '',
+      date: getCairoDateInfo(0).iso,
+      time: '11:00',
+      notes: '',
+      deliveryMethod: 'pickup',
+      deliveryAddress: '',
+    });
     setCompletedOrder(null);
     botProtection.refreshProtection();
     setStep('shop');
@@ -2402,7 +2479,7 @@ function HomePage() {
   return (
     <div className="min-h-[100dvh] bg-background surface-grid w-full overflow-x-hidden">
       <PublicHeader />
-      <main className="mx-auto max-w-6xl px-3.5 pb-20 sm:px-6 md:px-10">
+      <main className="mx-auto max-w-6xl px-3.5 pb-28 sm:px-6 md:px-10">
         {step === 'shop' && (
           <>
             <section className="grid items-end gap-8 pb-10 pt-8 sm:gap-10 sm:pb-14 sm:pt-12 md:grid-cols-[1.15fr_.85fr] md:pt-20">
@@ -2860,8 +2937,24 @@ function OrderDetails({
   turnstileResetSignal,
   onTurnstileVerify,
 }: {
-  customer: { name: string; phone: string; date: string; time: string; notes: string };
-  setCustomer: (value: { name: string; phone: string; date: string; time: string; notes: string }) => void;
+  customer: {
+    name: string;
+    phone: string;
+    date: string;
+    time: string;
+    notes: string;
+    deliveryMethod: 'pickup' | 'delivery';
+    deliveryAddress: string;
+  };
+  setCustomer: (value: {
+    name: string;
+    phone: string;
+    date: string;
+    time: string;
+    notes: string;
+    deliveryMethod: 'pickup' | 'delivery';
+    deliveryAddress: string;
+  }) => void;
   total: number;
   cartLines: Array<{
     category: Category;
@@ -2935,11 +3028,13 @@ function OrderDetails({
     formattedEn: customer.date,
   };
 
+  const isDelivery = customer.deliveryMethod === 'delivery';
   const valid =
     customer.name.trim().length >= 2 &&
     customer.phone.trim().length >= 7 &&
-    customer.date &&
-    customer.time;
+    Boolean(customer.date) &&
+    Boolean(customer.time) &&
+    (!isDelivery || customer.deliveryAddress.trim().length >= 5);
 
   return (
     <section className="mx-auto max-w-4xl py-6 sm:py-10 md:py-16">
@@ -2956,10 +3051,120 @@ function OrderDetails({
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-[hsl(9_54%_63%)]">
             {t('almostThere')}
           </p>
-          <h1 className="mt-2 font-display text-3xl sm:text-4xl">{t('meetYou')}</h1>
-          <p className="mt-2 sm:mt-3 text-sm text-muted-foreground">{t('holdOrder')}</p>
+          <h1 className="mt-2 font-display text-3xl sm:text-4xl">
+            {isDelivery ? t('deliveryTitle') : t('meetYou')}
+          </h1>
+          <p className="mt-2 sm:mt-3 text-sm text-muted-foreground">
+            {isDelivery ? t('deliverySubtitle') : t('holdOrder')}
+          </p>
 
           <div className="mt-6 sm:mt-8 space-y-6">
+            {/* Fulfillment Selector: Store Pickup vs Home Delivery */}
+            <div className="space-y-3 rounded-2xl border border-border/80 bg-card/60 p-4 sm:p-5">
+              <p className="text-sm font-bold flex items-center gap-2">
+                {isDelivery ? (
+                  <Truck size={17} className="text-[hsl(9_54%_63%)]" />
+                ) : (
+                  <Store size={17} className="text-[hsl(153_28%_48%)]" />
+                )}
+                <span>{t('fulfillmentMethod')}</span>
+              </p>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <button
+                  type="button"
+                  data-testid="button-fulfillment-pickup"
+                  onClick={() => update('deliveryMethod', 'pickup')}
+                  className={`flex items-start gap-3 rounded-xl border p-3.5 text-start transition-all ${
+                    !isDelivery
+                      ? 'border-[hsl(38_74%_63%)] bg-[hsl(164_31%_18%)] text-white shadow-md ring-1 ring-[hsl(38_74%_63%)]'
+                      : 'border-border bg-card text-foreground hover:bg-muted/70'
+                  }`}
+                >
+                  <div
+                    className={`grid size-9 shrink-0 place-items-center rounded-xl ${
+                      !isDelivery
+                        ? 'bg-[hsl(38_74%_63%/0.2)] text-[hsl(38_74%_63%)]'
+                        : 'bg-muted text-muted-foreground'
+                    }`}
+                  >
+                    <Store size={18} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-sm font-bold">
+                      <span>{t('storePickup')}</span>
+                      {!isDelivery && <Check size={14} className="text-[hsl(38_74%_63%)] shrink-0" />}
+                    </div>
+                    <p
+                      className={`mt-0.5 text-[11px] leading-4 ${
+                        !isDelivery ? 'text-[hsl(39_28%_80%)]' : 'text-muted-foreground'
+                      }`}
+                    >
+                      {t('storePickupSub')}
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="button-fulfillment-delivery"
+                  onClick={() => update('deliveryMethod', 'delivery')}
+                  className={`flex items-start gap-3 rounded-xl border p-3.5 text-start transition-all ${
+                    isDelivery
+                      ? 'border-[hsl(38_74%_63%)] bg-[hsl(164_31%_18%)] text-white shadow-md ring-1 ring-[hsl(38_74%_63%)]'
+                      : 'border-border bg-card text-foreground hover:bg-muted/70'
+                  }`}
+                >
+                  <div
+                    className={`grid size-9 shrink-0 place-items-center rounded-xl ${
+                      isDelivery
+                        ? 'bg-[hsl(38_74%_63%/0.2)] text-[hsl(38_74%_63%)]'
+                        : 'bg-muted text-muted-foreground'
+                    }`}
+                  >
+                    <Truck size={18} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-sm font-bold">
+                      <span>{t('homeDelivery')}</span>
+                      {isDelivery && <Check size={14} className="text-[hsl(38_74%_63%)] shrink-0" />}
+                    </div>
+                    <p
+                      className={`mt-0.5 text-[11px] leading-4 ${
+                        isDelivery ? 'text-[hsl(39_28%_80%)]' : 'text-muted-foreground'
+                      }`}
+                    >
+                      {t('homeDeliverySub')}
+                    </p>
+                  </div>
+                </button>
+              </div>
+
+              {isDelivery && (
+                <div className="pt-2 border-t border-border/60 animate-in fade-in slide-in-from-top-1 duration-200">
+                  <label className="block text-sm font-bold">
+                    <span className="flex items-center gap-1.5">
+                      <MapPin size={15} className="text-[hsl(9_54%_63%)] shrink-0" />
+                      <span>{t('deliveryAddressLabel')} *</span>
+                    </span>
+                    <textarea
+                      data-testid="input-delivery-address"
+                      rows={3}
+                      maxLength={300}
+                      required
+                      value={customer.deliveryAddress}
+                      onChange={(e) => update('deliveryAddress', e.target.value)}
+                      placeholder={t('deliveryAddressPlaceholder')}
+                      className="mt-2 w-full resize-none rounded-xl border border-input bg-card px-4 py-3 text-sm font-normal outline-none focus:border-primary focus:ring-2 focus:ring-ring/30"
+                    />
+                  </label>
+                  <p className="mt-1.5 text-[11px] leading-5 text-muted-foreground">
+                    {t('deliveryFeeNotice')}
+                  </p>
+                </div>
+              )}
+            </div>
+
             <label className="block text-sm font-bold">
               {t('yourName')}
               <input
@@ -2982,12 +3187,12 @@ function OrderDetails({
               />
             </label>
 
-            {/* Pickup Date Categories */}
+            {/* Pickup / Delivery Date Categories */}
             <div className="space-y-3.5 rounded-2xl border border-border/80 bg-card/60 p-4 sm:p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="text-sm font-bold flex items-center gap-2">
                   <CalendarDays size={17} className="text-[hsl(9_54%_63%)]" />
-                  <span>{t('pickupDate')}</span>
+                  <span>{isDelivery ? t('deliveryDate') : t('pickupDate')}</span>
                 </label>
                 {customer.date && (
                   <span className="rounded-full bg-[hsl(38_74%_63%/0.15)] px-3 py-1 text-xs font-semibold text-[hsl(34_65%_35%)] dark:text-[hsl(38_74%_63%)] flex items-center gap-1.5">
@@ -3189,7 +3394,7 @@ function OrderDetails({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="text-sm font-bold flex items-center gap-2">
                   <Clock3 size={17} className="text-[hsl(9_54%_63%)]" />
-                  <span>{t('pickupTimeSlot')}</span>
+                  <span>{isDelivery ? t('deliveryTimeSlot') : t('pickupTimeSlot')}</span>
                 </label>
                 {customer.time && (
                   <span className="rounded-full bg-[hsl(164_31%_18%/0.1)] dark:bg-[hsl(38_74%_63%/0.15)] px-2.5 py-1 text-xs font-bold text-[hsl(164_31%_24%)] dark:text-[hsl(38_74%_63%)]">
@@ -3298,7 +3503,7 @@ function OrderDetails({
                 <Clock3 size={16} className="text-[hsl(9_54%_63%)] shrink-0" />
                 <div className="text-foreground">
                   <span className="font-bold text-[hsl(164_31%_18%)] dark:text-[hsl(38_74%_63%)]">
-                    {t('selectedPickupNotice')}:
+                    {isDelivery ? t('selectedDeliveryNotice') : t('selectedPickupNotice')}:
                   </span>{' '}
                   <span className="font-bold underline decoration-[hsl(38_74%_63%)] decoration-2 underline-offset-2">
                     {formatDualDate(customer.date, language, sightingOffset)} — {formatPickupTimeSlot(customer.time, language)}
@@ -3403,7 +3608,9 @@ function OrderDetails({
             </span>
           </div>
 
-          <p className="mt-3 text-xs leading-5 text-[hsl(39_18%_69%)]">{t('paymentInPerson')}</p>
+          <p className="mt-3 text-xs leading-5 text-[hsl(39_18%_69%)]">
+            {isDelivery ? t('deliveryFeeNotice') : t('paymentInPerson')}
+          </p>
 
           <HoneypotField value={honeypot} onChange={onHoneypotChange} fieldId="hp-order-website" />
           <TurnstileWidget
@@ -3421,7 +3628,11 @@ function OrderDetails({
             className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-[hsl(38_74%_63%)] px-4 py-3 text-sm font-bold text-[hsl(164_31%_18%)] transition-transform hover:scale-[1.01] disabled:opacity-45 shadow-lg"
           >
             {isPending ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
-            {isPending ? t('sendingRequest') : t('placeRequest')}
+            {isPending
+              ? t('sendingRequest')
+              : isDelivery
+              ? t('placeDeliveryRequest')
+              : t('placeRequest')}
           </button>
           {error && <p className="mt-3 text-xs text-[hsl(9_54%_63%)]">{errorMessage || t('saveError')}</p>}
         </aside>
@@ -3441,7 +3652,13 @@ function OrderDetails({
             className="inline-flex items-center gap-2 rounded-xl bg-[hsl(38_74%_63%)] px-5 py-2.5 text-xs font-bold text-[hsl(164_31%_18%)] hover:brightness-95 disabled:opacity-45 shadow-md active:scale-95 transition-all"
           >
             {isPending ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
-            <span>{isPending ? t('sendingRequest') : t('placeRequest')}</span>
+            <span>
+              {isPending
+                ? t('sendingRequest')
+                : isDelivery
+                ? t('placeDeliveryRequest')
+                : t('placeRequest')}
+            </span>
           </button>
         </div>
       </div>
@@ -3500,11 +3717,23 @@ function OnScreenReceipt({ order }: { order: Order }) {
         </div>
       </div>
 
-      {/* Customer & Pickup Details */}
+      {/* Customer & Pickup / Delivery Details */}
       <div className="mt-6 rounded-2xl bg-muted/40 p-4 border border-border/60">
-        <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mb-3">
-          {t('customerDetails')}
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+            {t('customerDetails')}
+          </p>
+          <span
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+              order.deliveryMethod === 'delivery'
+                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+            }`}
+          >
+            {order.deliveryMethod === 'delivery' ? <Truck size={12} /> : <Store size={12} />}
+            <span>{order.deliveryMethod === 'delivery' ? t('homeDelivery') : t('storePickup')}</span>
+          </span>
+        </div>
         <div className="grid gap-3 sm:grid-cols-2 text-xs">
           <div>
             <span className="text-muted-foreground block">{t('yourName')}:</span>
@@ -3519,12 +3748,26 @@ function OnScreenReceipt({ order }: { order: Order }) {
           <div className="sm:col-span-2 flex items-center gap-2 pt-2 border-t border-border/40">
             <Clock3 size={15} className="text-[hsl(9_54%_63%)] shrink-0" />
             <div className="text-xs">
-              <span className="text-muted-foreground">{t('pickupDate')}: </span>
+              <span className="text-muted-foreground">
+                {order.deliveryMethod === 'delivery' ? t('deliveryDate') : t('pickupDate')}:{' '}
+              </span>
               <strong className="text-foreground font-semibold">
                 {formatDualDate(order.pickupDate, language)} — {formatPickupTimeSlot(order.pickupTime, language)}
               </strong>
             </div>
           </div>
+          {order.deliveryMethod === 'delivery' && order.deliveryAddress && (
+            <div
+              data-testid="receipt-card-delivery-address"
+              className="sm:col-span-2 flex items-start gap-2 rounded-xl border border-sky-500/25 bg-sky-500/8 p-2.5 text-xs"
+            >
+              <MapPin size={14} className="text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold text-foreground block">{t('deliveryAddressLabel')}:</span>
+                <span className="text-foreground/90 leading-5">{order.deliveryAddress}</span>
+              </div>
+            </div>
+          )}
           {order.notes && (
             <div className="sm:col-span-2 pt-2 border-t border-border/40 text-xs italic text-muted-foreground">
               <span>{t('kitchenNote')}: </span>
@@ -3679,7 +3922,17 @@ function TrackCard({ order }: { order: Order }) {
           <p className="font-mono-ui text-xs text-muted-foreground">{order.orderNumber}</p>
           <h2 className="mt-1 font-display text-3xl">{getStatusLabel(order.status, language)}</h2>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-bold ${
+              order.deliveryMethod === 'delivery'
+                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+            }`}
+          >
+            {order.deliveryMethod === 'delivery' ? <Truck size={12} /> : <Store size={12} />}
+            <span>{order.deliveryMethod === 'delivery' ? t('deliveryBadge') : t('pickupBadge')}</span>
+          </span>
           <span className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${isPaid ? 'bg-[hsl(153_28%_48%/0.15)] text-[hsl(153_38%_30%)]' : deposit > 0 ? 'bg-[hsl(38_74%_63%/0.2)] text-[hsl(34_65%_35%)]' : 'bg-muted text-muted-foreground'}`}>
             {getPaymentStatusLabel(order.paymentStatus || (isPaid ? 'paid' : deposit > 0 ? 'partially_paid' : 'unpaid'), language)}
           </span>
@@ -3699,8 +3952,16 @@ function TrackCard({ order }: { order: Order }) {
       </div>
       <div className="mt-7 grid gap-3 border-t border-border pt-5 text-sm sm:grid-cols-4">
         <div>
-          <p className="text-xs text-muted-foreground">{t('pickup')}</p>
+          <p className="text-xs text-muted-foreground">
+            {order.deliveryMethod === 'delivery' ? t('deliveryDate') : t('pickup')}
+          </p>
           <p className="mt-1 font-semibold">{formatDualDate(order.pickupDate, language)} — {formatPickupTimeSlot(order.pickupTime, language)}</p>
+          {order.deliveryMethod === 'delivery' && order.deliveryAddress && (
+            <p className="mt-1 text-[11px] text-muted-foreground flex items-center gap-1">
+              <MapPin size={11} className="shrink-0" />
+              <span className="truncate">{order.deliveryAddress}</span>
+            </p>
+          )}
         </div>
         <div>
           <p className="text-xs text-muted-foreground">{t('forCustomer')}</p>
@@ -4509,6 +4770,7 @@ function OrdersPage() {
   const initialQuery = useMemo(() => parseOrdersQueryParams(searchString), [searchString]);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState<OrderStatus | undefined>(() => initialQuery.status as OrderStatus | undefined);
+  const [deliveryFilter, setDeliveryFilter] = useState<'all' | 'pickup' | 'delivery'>('all');
   const [timeframe, setTimeframe] = useState<'all' | 'today' | 'week' | 'month' | 'custom'>(
     () => initialQuery.timeframe ?? 'all',
   );
@@ -4562,9 +4824,10 @@ function OrdersPage() {
   const params = useMemo(() => ({
     ...(debouncedSearch ? { search: debouncedSearch } : {}),
     ...(status ? { status } : {}),
+    ...(deliveryFilter !== 'all' ? { deliveryMethod: deliveryFilter } : {}),
     ...(timeframe !== 'all' && timeframe !== 'custom' ? { timeframe } : {}),
     ...(customDate && timeframe === 'custom' ? { date: customDate } : {}),
-  }), [debouncedSearch, status, timeframe, customDate]);
+  }), [debouncedSearch, status, deliveryFilter, timeframe, customDate]);
 
   const ordersQuery = useListOrders(params, {
     query: {
@@ -4587,6 +4850,9 @@ function OrdersPage() {
 
   const displayOrders = useMemo(() => {
     return rawOrders.filter((order) => {
+      if (deliveryFilter !== 'all' && (order.deliveryMethod || 'pickup') !== deliveryFilter) {
+        return false;
+      }
       const todayStr = getTodayCairo();
       const createdCairo = getCairoDateStr(order.createdAt);
 
@@ -4624,7 +4890,7 @@ function OrdersPage() {
       }
       return true;
     });
-  }, [rawOrders, timeframe, customDate]);
+  }, [rawOrders, deliveryFilter, timeframe, customDate]);
 
   const knownOrderIdsRef = useRef<Set<number>>(new Set());
   const initializedRef = useRef(false);
@@ -4864,9 +5130,50 @@ function OrdersPage() {
       </div>
     </div>
 
-    {/* Timeframe & Date Search Toolbar */}
+    {/* Timeframe, Delivery Method & Date Search Toolbar */}
     <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card p-3 shadow-xs">
       <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1 rounded-xl border border-border bg-muted/50 p-1">
+          <button
+            type="button"
+            data-testid="button-filter-delivery-all"
+            onClick={() => setDeliveryFilter('all')}
+            className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-all ${
+              deliveryFilter === 'all'
+                ? 'bg-card text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {language === 'ar' ? 'الكل' : 'All'}
+          </button>
+          <button
+            type="button"
+            data-testid="button-filter-delivery-pickup"
+            onClick={() => setDeliveryFilter('pickup')}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition-all ${
+              deliveryFilter === 'pickup'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <Store size={12} />
+            <span>{t('pickupBadge')}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="button-filter-delivery-delivery"
+            onClick={() => setDeliveryFilter('delivery')}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition-all ${
+              deliveryFilter === 'delivery'
+                ? 'bg-sky-600 text-white shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <Truck size={12} />
+            <span>{t('deliveryBadge')}</span>
+          </button>
+        </div>
+
         <div className="flex items-center gap-1.5 text-xs font-bold text-muted-foreground me-1">
           <CalendarDays size={15} className="text-primary" />
           <span>{language === 'ar' ? 'تصفية بالموعد:' : 'Time Period:'}</span>
@@ -5079,6 +5386,16 @@ function OrdersPage() {
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <p className="truncate text-sm font-bold text-foreground">{order.customerName}</p>
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                                order.deliveryMethod === 'delivery'
+                                  ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                  : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              }`}
+                            >
+                              {order.deliveryMethod === 'delivery' ? <Truck size={10} /> : <Store size={10} />}
+                              <span>{order.deliveryMethod === 'delivery' ? t('deliveryBadge') : t('pickupBadge')}</span>
+                            </span>
                             {(order.pickupTime?.includes('كاشير') || /^\d{3}(?:-\d+)?$/.test(order.orderNumber)) && (
                               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[hsl(38_74%_63%/0.2)] text-[hsl(34_65%_35%)] dark:text-[hsl(38_74%_63%)] text-[10px] font-bold">
                                 {language === 'ar' ? 'كاشير' : 'POS'}
@@ -5091,6 +5408,12 @@ function OrdersPage() {
                             )}
                           </div>
                           <p className="font-mono-ui text-[11px] text-muted-foreground">{order.orderNumber} · {order.phoneNumber}</p>
+                          {order.deliveryMethod === 'delivery' && order.deliveryAddress && (
+                            <p className="mt-0.5 flex items-center gap-1 text-[11px] text-sky-700 dark:text-sky-300 truncate max-w-[230px]">
+                              <MapPin size={10} className="shrink-0" />
+                              <span className="truncate">{order.deliveryAddress}</span>
+                            </p>
+                          )}
                         </div>
                       </button>
                     </div>
@@ -5230,6 +5553,16 @@ function OrdersPage() {
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <p className="truncate text-sm font-bold">{order.customerName}</p>
+                          <span
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                              order.deliveryMethod === 'delivery'
+                                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {order.deliveryMethod === 'delivery' ? <Truck size={10} /> : <Store size={10} />}
+                            <span>{order.deliveryMethod === 'delivery' ? t('deliveryBadge') : t('pickupBadge')}</span>
+                          </span>
                           {(order.pickupTime?.includes('كاشير') || /^\d{3}(?:-\d+)?$/.test(order.orderNumber)) && (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[hsl(38_74%_63%/0.2)] text-[hsl(34_65%_35%)] dark:text-[hsl(38_74%_63%)] text-[10px] font-bold">
                               {language === 'ar' ? 'كاشير' : 'POS'}
@@ -5242,6 +5575,12 @@ function OrdersPage() {
                           )}
                         </div>
                         <p className="font-mono-ui text-[10px] text-muted-foreground">{order.orderNumber} · {order.phoneNumber}</p>
+                        {order.deliveryMethod === 'delivery' && order.deliveryAddress && (
+                          <p className="mt-0.5 flex items-center gap-1 text-[10px] text-sky-700 dark:text-sky-300 truncate max-w-[220px]">
+                            <MapPin size={10} className="shrink-0" />
+                            <span className="truncate">{order.deliveryAddress}</span>
+                          </p>
+                        )}
                       </div>
                     </button>
                   </div>
@@ -5572,6 +5911,12 @@ function OrderDetail({
   const [isEditingDeposit, setIsEditingDeposit] = useState(startEditingDeposit);
   const [depositInput, setDepositInput] = useState<string>(order ? String(order.depositAmount ?? 0) : '0');
   const [paymentMethodInput, setPaymentMethodInput] = useState<string>(order?.paymentMethod || 'cash');
+  const [isEditingDelivery, setIsEditingDelivery] = useState(false);
+  const [deliveryMethodInput, setDeliveryMethodInput] = useState<'pickup' | 'delivery'>(
+    order?.deliveryMethod === 'delivery' ? 'delivery' : 'pickup',
+  );
+  const [deliveryAddressInput, setDeliveryAddressInput] = useState<string>(order?.deliveryAddress || '');
+  const [addressCopied, setAddressCopied] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [pendingPaymentOverride, setPendingPaymentOverride] = useState<Record<string, unknown> | null>(null);
@@ -5593,6 +5938,67 @@ function OrderDetail({
       setPaymentMethodInput(order.paymentMethod || 'cash');
     }
   }, [order?.id, order?.depositAmount, order?.paymentMethod, isEditingDeposit]);
+
+  useEffect(() => {
+    if (order && !isEditingDelivery) {
+      setDeliveryMethodInput(order.deliveryMethod === 'delivery' ? 'delivery' : 'pickup');
+      setDeliveryAddressInput(order.deliveryAddress || '');
+    }
+  }, [order?.id, order?.deliveryMethod, order?.deliveryAddress, isEditingDelivery]);
+
+  const handleSaveDelivery = () => {
+    if (!order) return;
+    setSaveStatus('idle');
+    setErrorMessage('');
+    const cleanedAddr = deliveryAddressInput.trim();
+    if (deliveryMethodInput === 'delivery' && cleanedAddr.length < 5) {
+      setSaveStatus('error');
+      setErrorMessage(
+        language === 'ar'
+          ? 'يرجى إدخال عنوان التوصيل بالتفصيل (5 أحرف على الأقل).'
+          : 'Please enter a detailed delivery address (at least 5 characters).',
+      );
+      return;
+    }
+
+    const payload = {
+      deliveryMethod: deliveryMethodInput,
+      deliveryAddress: deliveryMethodInput === 'delivery' ? cleanedAddr : null,
+    };
+
+    if (!isOwner && order.status === 'delivered') {
+      setPaymentOverrideError('');
+      setPaymentOverrideCode(undefined);
+      setPendingPaymentOverride(payload);
+      return;
+    }
+
+    updateOrder.mutate(
+      { orderId: order.id, data: payload },
+      {
+        onSuccess: (updated) => {
+          setSaveStatus('success');
+          setIsEditingDelivery(false);
+          queryClient.invalidateQueries({ queryKey: ['orders'] });
+          queryClient.invalidateQueries({ queryKey: ['/api/orders'] });
+          queryClient.invalidateQueries({ queryKey: getListOrdersQueryKey() });
+          queryClient.invalidateQueries({ queryKey: getGetOrderQueryKey(order.id) });
+          queryClient.invalidateQueries({ queryKey: ['/api/orders', order.id] });
+          if (updated) {
+            queryClient.setQueryData(getGetOrderQueryKey(order.id), updated);
+          }
+          setTimeout(() => setSaveStatus('idle'), 3000);
+        },
+        onError: (err: any) => {
+          setSaveStatus('error');
+          setErrorMessage(
+            err?.data?.error ||
+              (language === 'ar' ? 'تعذر تحديث بيانات التوصيل.' : 'Failed to update delivery details.'),
+          );
+        },
+      },
+    );
+  };
 
   const handleMarkPaid = () => {
     if (!order) return;
@@ -5717,6 +6123,7 @@ function OrderDetail({
       );
       setSaveStatus('success');
       setIsEditingDeposit(false);
+      setIsEditingDelivery(false);
       queryClient.invalidateQueries({ queryKey: ['orders'] });
       queryClient.invalidateQueries({ queryKey: ['/api/orders'] });
       queryClient.invalidateQueries({ queryKey: ['/api/customers'] });
@@ -5771,17 +6178,145 @@ function OrderDetail({
         <PageLoader label={t('loadingOrders')} />
       ) : order ? (
         <>
-          <div className="mt-6 rounded-2xl bg-muted p-4">
-            <div className="flex justify-between items-center">
+          <div className="mt-6 rounded-2xl bg-muted p-4 space-y-2">
+            <div className="flex justify-between items-center gap-2">
               <span className="text-sm font-bold">{order.customerName}</span>
-              <StatusPill status={order.status} />
+              <div className="flex items-center gap-1.5">
+                <span
+                  data-testid="badge-order-detail-delivery"
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                    order.deliveryMethod === 'delivery'
+                      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {order.deliveryMethod === 'delivery' ? <Truck size={11} /> : <Store size={11} />}
+                  <span>{order.deliveryMethod === 'delivery' ? t('homeDelivery') : t('storePickup')}</span>
+                </span>
+                <StatusPill status={order.status} />
+              </div>
             </div>
-            <p className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+            <p className="flex items-center gap-2 text-xs text-muted-foreground">
               <Phone size={13} /> {order.phoneNumber}
             </p>
-            <p className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
+            <p className="flex items-center gap-2 text-xs text-muted-foreground">
               <CalendarDays size={13} /> {formatDualDate(order.pickupDate, language)} — {formatPickupTimeSlot(order.pickupTime, language)}
             </p>
+
+            {order.deliveryMethod === 'delivery' && order.deliveryAddress && (
+              <div
+                data-testid="box-order-detail-address"
+                className="mt-2 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-xs space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-foreground flex items-center gap-1.5">
+                    <MapPin size={13} className="text-sky-600 dark:text-sky-400" />
+                    <span>{t('deliveryAddressLabel')}:</span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="button-copy-delivery-address"
+                    onClick={() => {
+                      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                        navigator.clipboard.writeText(order.deliveryAddress || '').then(() => {
+                          setAddressCopied(true);
+                          setTimeout(() => setAddressCopied(false), 2000);
+                        });
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2 py-1 text-[10px] font-bold hover:bg-muted"
+                  >
+                    {addressCopied ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
+                    <span>{addressCopied ? t('addressCopied') : t('copyAddress')}</span>
+                  </button>
+                </div>
+                <p className="text-foreground leading-5 select-all">{order.deliveryAddress}</p>
+              </div>
+            )}
+
+            <div className="pt-1 flex justify-end">
+              <button
+                type="button"
+                data-testid="button-toggle-delivery-editor"
+                onClick={() => setIsEditingDelivery(!isEditingDelivery)}
+                className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-bold text-foreground hover:bg-muted"
+              >
+                <Pencil size={11} />
+                <span>
+                  {language === 'ar'
+                    ? 'تعديل طريقة الاستلام والعنوان'
+                    : 'Edit Fulfillment & Address'}
+                </span>
+              </button>
+            </div>
+
+            {isEditingDelivery && (
+              <div className="mt-2 rounded-xl border border-border bg-card p-3 space-y-2.5 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    data-testid="button-edit-fulfillment-pickup"
+                    onClick={() => setDeliveryMethodInput('pickup')}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-bold ${
+                      deliveryMethodInput === 'pickup'
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : 'border-border bg-muted/40 text-foreground'
+                    }`}
+                  >
+                    <Store size={13} />
+                    <span>{t('storePickup')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="button-edit-fulfillment-delivery"
+                    onClick={() => setDeliveryMethodInput('delivery')}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-bold ${
+                      deliveryMethodInput === 'delivery'
+                        ? 'border-sky-600 bg-sky-600 text-white'
+                        : 'border-border bg-muted/40 text-foreground'
+                    }`}
+                  >
+                    <Truck size={13} />
+                    <span>{t('homeDelivery')}</span>
+                  </button>
+                </div>
+                {deliveryMethodInput === 'delivery' && (
+                  <textarea
+                    data-testid="input-edit-delivery-address"
+                    rows={2}
+                    maxLength={300}
+                    value={deliveryAddressInput}
+                    onChange={(e) => setDeliveryAddressInput(e.target.value)}
+                    placeholder={t('deliveryAddressPlaceholder')}
+                    className="w-full resize-none rounded-lg border border-input bg-background px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-primary"
+                  />
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    data-testid="button-save-delivery-details"
+                    onClick={handleSaveDelivery}
+                    disabled={updateOrder.isPending}
+                    className="flex-1 rounded-lg bg-primary py-2 text-xs font-bold text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                  >
+                    {updateOrder.isPending
+                      ? language === 'ar'
+                        ? 'جاري الحفظ...'
+                        : 'Saving...'
+                      : language === 'ar'
+                      ? 'حفظ التوصيل'
+                      : 'Save Fulfillment'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingDelivery(false)}
+                    className="rounded-lg border border-border px-3 py-2 text-xs font-bold text-muted-foreground hover:bg-muted"
+                  >
+                    {t('cancel')}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="mt-5 space-y-3">
@@ -5857,7 +6392,7 @@ function OrderDetail({
             {saveStatus === 'success' && (
               <div className="mt-2 rounded-xl bg-[hsl(153_28%_48%/0.15)] border border-[hsl(153_28%_48%/0.3)] p-2.5 text-xs text-[hsl(153_38%_30%)] font-bold flex items-center gap-2">
                 <Check size={14} />
-                <span>{language === 'ar' ? 'تم حفظ بيانات العربون بنجاح!' : 'Deposit saved successfully!'}</span>
+                <span>{language === 'ar' ? 'تم حفظ التعديلات بنجاح!' : 'Saved successfully!'}</span>
               </div>
             )}
             {saveStatus === 'error' && (

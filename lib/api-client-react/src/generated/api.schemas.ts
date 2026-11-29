@@ -135,6 +135,8 @@ export const OrderCreatedBy = {
   admin: 'admin',
 } as const;
 
+export type DeliveryMethod = 'pickup' | 'delivery';
+
 export interface Order {
   id: number;
   orderNumber: string;
@@ -142,6 +144,9 @@ export interface Order {
   phoneNumber: string;
   pickupDate: string;
   pickupTime: string;
+  deliveryMethod?: DeliveryMethod;
+  /** @nullable */
+  deliveryAddress?: string | null;
   status: OrderStatus;
   /** @nullable */
   notes: string | null;
@@ -217,6 +222,9 @@ export interface OrderInput {
      * @maxLength 32
      */
   pickupTime: string;
+  deliveryMethod?: DeliveryMethod;
+  /** @nullable */
+  deliveryAddress?: string | null;
   notes?: string;
   depositAmount?: number;
   paymentMethod?: string;
@@ -245,6 +253,9 @@ export interface OrderUpdate {
   pickupDate?: string;
   /** @maxLength 32 */
   pickupTime?: string;
+  deliveryMethod?: DeliveryMethod;
+  /** @nullable */
+  deliveryAddress?: string | null;
   notes?: string;
   depositAmount?: number;
   remainingBalance?: number;
@@ -418,6 +429,7 @@ status?: OrderStatus;
 date?: string;
 search?: string;
 timeframe?: ListOrdersTimeframe;
+deliveryMethod?: DeliveryMethod;
 };
 
 export type ListOrdersTimeframe = typeof ListOrdersTimeframe[keyof typeof ListOrdersTimeframe];

@@ -87,6 +87,7 @@ import {
   escapeLikePattern,
   maskCustomerName,
   maskPhoneNumber,
+  maskDeliveryAddress,
   parseDepositAmount,
   toDateString,
   fallbackOrders,
@@ -258,7 +259,14 @@ const HardenedCreateOrderBody = CreateOrderBody.extend({
   customerName: z.string().trim().min(2).max(160),
   phoneNumber: z.string().trim().min(7).max(32),
   pickupTime: z.string().trim().min(1).max(32),
+  deliveryMethod: z.enum(["pickup", "delivery"]).default("pickup"),
+  deliveryAddress: z.string().max(300).nullish(),
   notes: z.string().max(500).optional(),
+});
+
+const HardenedUpdateOrderBody = UpdateOrderBody.extend({
+  deliveryMethod: z.enum(["pickup", "delivery"]).optional(),
+  deliveryAddress: z.string().max(300).nullish(),
 });
 
 /* ========================================================================== */
@@ -1128,6 +1136,7 @@ router.delete("/categories/:categoryId", requirePermission("inventory"), async (
 async function listOrderRecords(filters: {
   id?: number;
   status?: string;
+  deliveryMethod?: "pickup" | "delivery";
   date?: string;
   search?: string;
   timeframe?: string;
@@ -1146,6 +1155,9 @@ async function listOrderRecords(filters: {
       if (filters.status) {
         conditions.push(eq(ordersTable.status, filters.status as any));
       }
+      if (filters.deliveryMethod) {
+        conditions.push(eq(ordersTable.deliveryMethod, filters.deliveryMethod));
+      }
       if (filters.date) {
         conditions.push(eq(ordersTable.pickupDate, filters.date));
       }
@@ -1156,6 +1168,7 @@ async function listOrderRecords(filters: {
             ilike(ordersTable.customerName, `%${clean}%`),
             ilike(ordersTable.phoneNumber, `%${clean}%`),
             ilike(ordersTable.orderNumber, `%${clean}%`),
+            ilike(ordersTable.deliveryAddress, `%${clean}%`),
           ),
         );
       }
@@ -1202,6 +1215,8 @@ async function listOrderRecords(filters: {
         phoneNumber: order.phoneNumber,
         pickupDate: order.pickupDate,
         pickupTime: order.pickupTime,
+        deliveryMethod: (order.deliveryMethod === "delivery" ? "delivery" : "pickup") as "pickup" | "delivery",
+        deliveryAddress: order.deliveryAddress ?? null,
         status: order.status,
         notes: order.notes,
         totalPrice: numberValue(order.totalPrice),
@@ -1223,13 +1238,15 @@ async function listOrderRecords(filters: {
     .filter((order) => {
       if (filters.id !== undefined && order.id !== filters.id) return false;
       if (filters.status && order.status !== filters.status) return false;
+      if (filters.deliveryMethod && (order.deliveryMethod || "pickup") !== filters.deliveryMethod) return false;
       if (filters.date && order.pickupDate !== filters.date) return false;
       if (filters.search) {
         const s = filters.search.toLowerCase();
         if (
           !order.customerName.toLowerCase().includes(s) &&
           !order.phoneNumber.includes(s) &&
-          !order.orderNumber.toLowerCase().includes(s)
+          !order.orderNumber.toLowerCase().includes(s) &&
+          !(order.deliveryAddress || "").toLowerCase().includes(s)
         ) {
           return false;
         }
@@ -1243,8 +1260,13 @@ router.get("/orders", requirePermission(["orders", "inventory"]), async (req, re
   try {
     const rawSearch = typeof req.query.search === "string" ? sanitizeTextInput(req.query.search, 100) : undefined;
     const rawDate = typeof req.query.date === "string" ? sanitizeTextInput(req.query.date, 32) : undefined;
+    const rawDeliveryMethod =
+      req.query.deliveryMethod === "delivery" || req.query.deliveryMethod === "pickup"
+        ? req.query.deliveryMethod
+        : undefined;
     const orders = await listOrderRecords({
       status: typeof req.query.status === "string" ? req.query.status : undefined,
+      deliveryMethod: rawDeliveryMethod,
       date: rawDate || undefined,
       search: rawSearch || undefined,
       timeframe: typeof req.query.timeframe === "string" ? req.query.timeframe : undefined,
@@ -1457,11 +1479,27 @@ router.post("/orders", async (req, res, next) => {
     }
 
     const parsedInput = HardenedCreateOrderBody.parse(req.body);
+    const deliveryMethod: "pickup" | "delivery" =
+      parsedInput.deliveryMethod === "delivery" ? "delivery" : "pickup";
+    const deliveryAddress =
+      deliveryMethod === "delivery"
+        ? sanitizeTextInput(parsedInput.deliveryAddress ?? "", 300, { allowNewlines: true })
+        : null;
+
+    if (deliveryMethod === "delivery" && (!deliveryAddress || deliveryAddress.length < 5)) {
+      res.status(400).json({
+        error: "يرجى إدخال عنوان التوصيل بالتفصيل (5 أحرف على الأقل)",
+      });
+      return;
+    }
+
     const input = {
       ...parsedInput,
       customerName: sanitizeTextInput(parsedInput.customerName, 160),
       phoneNumber: sanitizeTextInput(parsedInput.phoneNumber, 32),
       pickupTime: sanitizeTextInput(parsedInput.pickupTime, 32),
+      deliveryMethod,
+      deliveryAddress,
       notes:
         parsedInput.notes !== undefined
           ? sanitizeTextInput(parsedInput.notes, 500, { allowNewlines: true })
@@ -1635,6 +1673,8 @@ router.post("/orders", async (req, res, next) => {
               phoneNumber: input.phoneNumber,
               pickupDate: toDateString(input.pickupDate),
               pickupTime: input.pickupTime,
+              deliveryMethod: input.deliveryMethod,
+              deliveryAddress: input.deliveryAddress,
               status: initialStatus,
               notes: input.notes || null,
               totalPrice: totalPrice.toFixed(2),
@@ -1748,6 +1788,8 @@ router.post("/orders", async (req, res, next) => {
       phoneNumber: input.phoneNumber,
       pickupDate: toDateString(input.pickupDate),
       pickupTime: input.pickupTime,
+      deliveryMethod: input.deliveryMethod,
+      deliveryAddress: input.deliveryAddress,
       status: initialStatus,
       notes: input.notes,
       totalPrice: memTotalPrice,
@@ -1852,6 +1894,11 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
               phoneNumber: maskPhoneNumber(order.phoneNumber),
               pickupDate: order.pickupDate,
               pickupTime: order.pickupTime,
+              deliveryMethod: (order.deliveryMethod === "delivery" ? "delivery" : "pickup") as "pickup" | "delivery",
+              deliveryAddress:
+                order.deliveryMethod === "delivery"
+                  ? maskDeliveryAddress(order.deliveryAddress)
+                  : null,
               status: order.status,
               notes: "",
               totalPrice: numberValue(order.totalPrice),
@@ -1886,6 +1933,11 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
         ...order,
         customerName: maskCustomerName(order.customerName),
         phoneNumber: maskPhoneNumber(order.phoneNumber),
+        deliveryMethod: (order.deliveryMethod === "delivery" ? "delivery" : "pickup") as "pickup" | "delivery",
+        deliveryAddress:
+          order.deliveryMethod === "delivery"
+            ? maskDeliveryAddress(order.deliveryAddress)
+            : null,
         notes: "",
       })),
     );
@@ -1906,12 +1958,14 @@ router.get("/orders/export", requirePermission("orders"), async (req, res, next)
     const filtered = orders.filter((order) => new Date(order.createdAt) >= start);
 
     const lines = [
-      ["رقم الطلب", "الاسم", "الموبايل", "الاستلام", "الحالة", "الإجمالي", "العربون", "المتبقي", "طريقة الدفع", "حالة الدفع"].join(","),
+      ["رقم الطلب", "الاسم", "الموبايل", "طريقة الاستلام", "عنوان التوصيل", "الموعد", "الحالة", "الإجمالي", "العربون", "المتبقي", "طريقة الدفع", "حالة الدفع"].join(","),
       ...filtered.map((order) =>
         [
           sanitizeCsvCell(order.orderNumber),
           sanitizeCsvCell(order.customerName),
           sanitizeCsvCell(order.phoneNumber),
+          sanitizeCsvCell(order.deliveryMethod === "delivery" ? "توصيل للمنزل" : "استلام من المحل"),
+          sanitizeCsvCell(order.deliveryMethod === "delivery" ? order.deliveryAddress || "" : ""),
           sanitizeCsvCell(`${order.pickupDate} ${order.pickupTime}`),
           sanitizeCsvCell(order.status),
           sanitizeCsvCell(order.totalPrice),
@@ -2132,6 +2186,10 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
           res.status(409).json({ error: err.message });
           return;
         }
+        if (err instanceof OrderValidationError) {
+          res.status(400).json({ error: err.message });
+          return;
+        }
         if (err instanceof OverrideForbiddenError) {
           res.status(403).json({ error: err.message, code: err.code });
           return;
@@ -2229,7 +2287,7 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
       res.status(400).json({ error: "رقم الطلب غير صالح" });
       return;
     }
-    const input = UpdateOrderBody.parse(req.body);
+    const input = HardenedUpdateOrderBody.parse(req.body);
     const { overridePassword, overrideReason } = extractOverrideInputs(req);
     const authUser = await getAuthenticatedUser(req);
     const actorLabel = authUser?.username || authUser?.firstName || "staff";
@@ -2244,11 +2302,11 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
       try {
         await ensureDatabaseSchema();
         const orderPatch: Record<string, any> = {};
-        if (input.customerName !== undefined) orderPatch.customerName = input.customerName;
-        if (input.phoneNumber !== undefined) orderPatch.phoneNumber = input.phoneNumber;
+        if (input.customerName !== undefined) orderPatch.customerName = sanitizeTextInput(input.customerName, 160);
+        if (input.phoneNumber !== undefined) orderPatch.phoneNumber = sanitizeTextInput(input.phoneNumber, 32);
         if (input.pickupDate !== undefined) orderPatch.pickupDate = toDateString(input.pickupDate);
-        if (input.pickupTime !== undefined) orderPatch.pickupTime = input.pickupTime;
-        if (input.notes !== undefined) orderPatch.notes = input.notes;
+        if (input.pickupTime !== undefined) orderPatch.pickupTime = sanitizeTextInput(input.pickupTime, 32);
+        if (input.notes !== undefined) orderPatch.notes = sanitizeTextInput(input.notes, 500, { allowNewlines: true });
         if (input.status !== undefined) orderPatch.status = input.status;
 
         const updated = await db.transaction(async (tx) => {
@@ -2261,6 +2319,25 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
             .for("update");
 
           if (!existingOrder) return null;
+
+          if (input.deliveryMethod !== undefined || input.deliveryAddress !== undefined) {
+            const nextMethod: "pickup" | "delivery" =
+              input.deliveryMethod ?? (existingOrder.deliveryMethod === "delivery" ? "delivery" : "pickup");
+            if (nextMethod === "pickup") {
+              orderPatch.deliveryMethod = "pickup";
+              orderPatch.deliveryAddress = null;
+            } else {
+              const nextAddr =
+                input.deliveryAddress !== undefined
+                  ? sanitizeTextInput(input.deliveryAddress ?? "", 300, { allowNewlines: true })
+                  : sanitizeTextInput(existingOrder.deliveryAddress ?? "", 300, { allowNewlines: true });
+              if (!nextAddr || nextAddr.length < 5) {
+                throw new OrderValidationError("يرجى إدخال عنوان التوصيل بالتفصيل (5 أحرف على الأقل)");
+              }
+              orderPatch.deliveryMethod = "delivery";
+              orderPatch.deliveryAddress = nextAddr;
+            }
+          }
 
           if (existingOrder.status === "delivered" && nonOwnerActor) {
             await assertCollectedOrderOverride(req, authUser, overridePassword, tx);
@@ -2430,6 +2507,10 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
           res.status(409).json({ error: err.message });
           return;
         }
+        if (err instanceof OrderValidationError) {
+          res.status(400).json({ error: err.message });
+          return;
+        }
         if (err instanceof OverrideForbiddenError) {
           res.status(403).json({ error: err.message, code: err.code });
           return;
@@ -2467,6 +2548,26 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
           return;
         }
         throw err;
+      }
+    }
+
+    if (input.deliveryMethod !== undefined || input.deliveryAddress !== undefined) {
+      const nextMethod: "pickup" | "delivery" =
+        input.deliveryMethod ?? (order.deliveryMethod === "delivery" ? "delivery" : "pickup");
+      if (nextMethod === "pickup") {
+        (input as any).deliveryMethod = "pickup";
+        (input as any).deliveryAddress = null;
+      } else {
+        const nextAddr =
+          input.deliveryAddress !== undefined
+            ? sanitizeTextInput(input.deliveryAddress ?? "", 300, { allowNewlines: true })
+            : sanitizeTextInput(order.deliveryAddress ?? "", 300, { allowNewlines: true });
+        if (!nextAddr || nextAddr.length < 5) {
+          res.status(400).json({ error: "يرجى إدخال عنوان التوصيل بالتفصيل (5 أحرف على الأقل)" });
+          return;
+        }
+        (input as any).deliveryMethod = "delivery";
+        (input as any).deliveryAddress = nextAddr;
       }
     }
 

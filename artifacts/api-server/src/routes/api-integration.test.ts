@@ -1148,4 +1148,112 @@ describe("Collected Order Override Password Protection", () => {
       .send({ username: renamedUsername, password: "NewStrongPass456", role: "staff" });
     expect(loginNewPwd.status).toBe(200);
   });
+
+  it("Delivery vs Pickup: validates address when delivery, clears on pickup, masks on /track, filters in admin & exports CSV", async () => {
+    const owner = fallbackUsers.find((u) => u.role === "owner")!;
+    const ownerToken = createSessionToken(owner.id);
+
+    // 1. Delivery without address or short address is rejected with 400
+    const missingAddrRes = await request(app).post("/orders").send({
+      customerName: "عميل توصيل ناقص",
+      phoneNumber: "01066661111",
+      pickupDate: "2026-04-20",
+      pickupTime: "12:00",
+      deliveryMethod: "delivery",
+      items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+    });
+    expect(missingAddrRes.status).toBe(400);
+
+    const shortAddrRes = await request(app).post("/orders").send({
+      customerName: "عميل توصيل قصير",
+      phoneNumber: "01066661112",
+      pickupDate: "2026-04-20",
+      pickupTime: "12:00",
+      deliveryMethod: "delivery",
+      deliveryAddress: "ش 1",
+      items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+    });
+    expect(shortAddrRes.status).toBe(400);
+
+    // 2. Valid delivery order persists method & full address with items-only pricing
+    const fullAddress = "مدينة نصر - شارع عباس العقاد - عمارة 14 الدور 3";
+    const deliveryOrderRes = await request(app).post("/orders").send({
+      customerName: "عميل توصيل كامل",
+      phoneNumber: "01066661113",
+      pickupDate: "2026-04-20",
+      pickupTime: "14:00",
+      deliveryMethod: "delivery",
+      deliveryAddress: fullAddress,
+      items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+    });
+    expect(deliveryOrderRes.status).toBe(201);
+    expect(deliveryOrderRes.body.deliveryMethod).toBe("delivery");
+    expect(deliveryOrderRes.body.deliveryAddress).toBe(fullAddress);
+
+    // 3. Pickup order ignores/clears any passed deliveryAddress
+    const pickupOrderRes = await request(app).post("/orders").send({
+      customerName: "عميل استلام محل",
+      phoneNumber: "01066661114",
+      pickupDate: "2026-04-20",
+      pickupTime: "15:00",
+      deliveryMethod: "pickup",
+      deliveryAddress: "عنوان قديم يجب مسحه",
+      items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+    });
+    expect(pickupOrderRes.status).toBe(201);
+    expect(pickupOrderRes.body.deliveryMethod).toBe("pickup");
+    expect(pickupOrderRes.body.deliveryAddress).toBeNull();
+
+    // 4. Public /orders/track returns deliveryMethod + masked deliveryAddress
+    const trackRes = await request(app)
+      .get("/orders/track")
+      .query({ orderNumber: deliveryOrderRes.body.orderNumber });
+    expect(trackRes.status).toBe(200);
+    expect(trackRes.body[0].deliveryMethod).toBe("delivery");
+    expect(trackRes.body[0].deliveryAddress).toContain("***");
+    expect(trackRes.body[0].deliveryAddress).not.toContain("عمارة 14");
+
+    // 5. Admin /orders?deliveryMethod=delivery returns only delivery orders & searches by address
+    const filterDeliveryRes = await request(app)
+      .get("/orders")
+      .set("x-staff-session", ownerToken)
+      .query({ deliveryMethod: "delivery" });
+    expect(filterDeliveryRes.status).toBe(200);
+    expect(filterDeliveryRes.body.every((o: any) => o.deliveryMethod === "delivery")).toBe(true);
+    expect(filterDeliveryRes.body.some((o: any) => o.id === deliveryOrderRes.body.id)).toBe(true);
+
+    // 6. Admin can switch an order between pickup and delivery via PATCH
+    const switchToDeliveryBad = await request(app)
+      .patch(`/orders/${pickupOrderRes.body.id}`)
+      .set("x-staff-session", ownerToken)
+      .send({ deliveryMethod: "delivery", deliveryAddress: "12" });
+    expect(switchToDeliveryBad.status).toBe(400);
+
+    const switchedAddress = "المعادي - شارع 9 - برج السلام الدور الثاني";
+    const switchToDeliveryOk = await request(app)
+      .patch(`/orders/${pickupOrderRes.body.id}`)
+      .set("x-staff-session", ownerToken)
+      .send({ deliveryMethod: "delivery", deliveryAddress: switchedAddress });
+    expect(switchToDeliveryOk.status).toBe(200);
+    expect(switchToDeliveryOk.body.deliveryMethod).toBe("delivery");
+    expect(switchToDeliveryOk.body.deliveryAddress).toBe(switchedAddress);
+
+    const switchBackPickup = await request(app)
+      .patch(`/orders/${pickupOrderRes.body.id}`)
+      .set("x-staff-session", ownerToken)
+      .send({ deliveryMethod: "pickup" });
+    expect(switchBackPickup.status).toBe(200);
+    expect(switchBackPickup.body.deliveryMethod).toBe("pickup");
+    expect(switchBackPickup.body.deliveryAddress).toBeNull();
+
+    // 7. CSV Export includes delivery method & address columns
+    const exportRes = await request(app)
+      .get("/orders/export")
+      .set("x-staff-session", ownerToken)
+      .query({ range: "day" });
+    expect(exportRes.status).toBe(200);
+    expect(exportRes.text).toContain("طريقة الاستلام");
+    expect(exportRes.text).toContain("عنوان التوصيل");
+    expect(exportRes.text).toContain("توصيل للمنزل");
+  });
 });
