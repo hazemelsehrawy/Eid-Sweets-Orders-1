@@ -1897,7 +1897,7 @@ function AdminShell({ children }: { children: ReactNode }) {
                         type="button"
                         onClick={() => {
                           setNotificationsOpen(false);
-                          setLocation(`/admin/orders?status=pending&orderId=${order.id}`);
+                          setLocation(`/admin/orders?orderId=${order.id}`);
                         }}
                         className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-start hover:bg-muted transition-colors"
                       >
@@ -5092,6 +5092,18 @@ function OrdersPage() {
       setSelectedId(parsed.orderId);
     }
   }, [searchString]);
+
+  const handleStatusFilterChange = (nextStatus: OrderStatus | undefined) => {
+    setStatus(nextStatus);
+    const nextParams = new URLSearchParams(searchString.startsWith('?') ? searchString.slice(1) : searchString);
+    if (nextStatus) {
+      nextParams.set('status', nextStatus);
+    } else {
+      nextParams.delete('status');
+    }
+    const qs = nextParams.toString();
+    setLocation(qs ? `/admin/orders?${qs}` : '/admin/orders', { replace: true });
+  };
   const [startWithDepositEdit, setStartWithDepositEdit] = useState(false);
   const [quickPrintOrder, setQuickPrintOrder] = useState<Order | null>(null);
 
@@ -5424,8 +5436,8 @@ function OrdersPage() {
       </div>
       <div className="flex items-center gap-2 overflow-auto">
         <Filter size={15} className="ms-2 shrink-0 text-muted-foreground" />
-        <button data-testid="button-filter-all" onClick={() => setStatus(undefined)} className={`whitespace-nowrap rounded-lg px-3 py-2 text-xs font-bold ${!status ? 'bg-primary text-primary-foreground' : 'hover:bg-muted'}`}>{t('allOrders')}</button>
-        {(['pending', 'accepted', 'preparing', 'ready', 'delivered', 'rejected'] as OrderStatus[]).map((item) => <button key={item} data-testid={`button-filter-${item}`} onClick={() => setStatus(item)} className={`whitespace-nowrap rounded-lg px-3 py-2 text-xs font-bold ${status === item ? 'bg-primary text-primary-foreground' : 'hover:bg-muted'}`}>{getStatusLabel(item, language)}</button>)}
+        <button type="button" data-testid="button-filter-all" onClick={() => handleStatusFilterChange(undefined)} className={`whitespace-nowrap rounded-lg px-3 py-2 text-xs font-bold ${!status ? 'bg-primary text-primary-foreground' : 'hover:bg-muted'}`}>{t('allOrders')}</button>
+        {(['pending', 'accepted', 'preparing', 'ready', 'delivered', 'rejected'] as OrderStatus[]).map((item) => <button key={item} type="button" data-testid={`button-filter-${item}`} onClick={() => handleStatusFilterChange(item)} className={`whitespace-nowrap rounded-lg px-3 py-2 text-xs font-bold ${status === item ? 'bg-primary text-primary-foreground' : 'hover:bg-muted'}`}>{getStatusLabel(item, language)}</button>)}
       </div>
     </div>
 
@@ -5588,7 +5600,7 @@ function OrdersPage() {
     </div>
 
     <div className="mt-5 overflow-hidden rounded-2xl border border-border bg-card">
-      {ordersQuery.isLoading ? <PageLoader label={t('loadingOrders')} /> : ordersQuery.isError ? <div className="p-6"><QueryError retry={() => ordersQuery.refetch()} /></div> : displayOrders.length === 0 ? <div className="p-14 text-center"><Archive className="mx-auto text-muted-foreground" size={25} /><p className="mt-3 font-display text-2xl">{t('noOrdersView')}</p><p className="mt-1 text-sm text-muted-foreground">{language === 'ar' ? 'لا توجد طلبات تطابق هذه التصفية أو التاريخ المختار.' : t('clearSearch')}</p></div> : <>
+      {ordersQuery.isLoading ? <PageLoader label={t('loadingOrders')} /> : ordersQuery.isError && rawOrders.length === 0 ? <div className="p-6"><QueryError retry={() => ordersQuery.refetch()} /></div> : displayOrders.length === 0 ? <div className="p-14 text-center"><Archive className="mx-auto text-muted-foreground" size={25} /><p className="mt-3 font-display text-2xl">{t('noOrdersView')}</p><p className="mt-1 text-sm text-muted-foreground">{language === 'ar' ? 'لا توجد طلبات تطابق هذه التصفية أو التاريخ المختار.' : t('clearSearch')}</p></div> : <>
         {/* Desktop Table Header (>= 1280px) */}
         <div className="hidden grid-cols-[38px_1.2fr_.8fr_.6fr_.65fr_.6fr_.45fr_.45fr] items-center gap-3 border-b border-border bg-muted/60 px-5 py-3 text-[10px] font-bold uppercase tracking-[0.14em] text-muted-foreground xl:grid">
           <div className="flex items-center justify-center">
@@ -6138,6 +6150,11 @@ function OrdersPage() {
           if (searchString.includes('orderId=')) {
             const nextParams = new URLSearchParams(searchString.startsWith('?') ? searchString.slice(1) : searchString);
             nextParams.delete('orderId');
+            if (status) {
+              nextParams.set('status', status);
+            } else {
+              nextParams.delete('status');
+            }
             const qs = nextParams.toString();
             setLocation(qs ? `/admin/orders?${qs}` : '/admin/orders', { replace: true });
           }
