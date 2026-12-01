@@ -15,11 +15,18 @@ import {
 } from "../lib/bot-protection";
 import { isBlockedApiUserAgent } from "../middlewares/security";
 import { ADMIN_INITIAL_PASSWORD, createSessionToken, fallbackUsers, hashPassword } from "../services/staff-auth.service";
+import {
+  fallbackShopSettings,
+  GUEST_ORDER_HOURLY_LIMIT_KEY,
+  resetGuestOrderLimitsCache,
+} from "../services/shop-settings.service";
 
 describe("Security Hardening & Anti-Bot Suite", () => {
   beforeEach(() => {
     resetMemoryRateLimitStore();
     resetUsedFormTokenNonces();
+    fallbackShopSettings.delete(GUEST_ORDER_HOURLY_LIMIT_KEY);
+    resetGuestOrderLimitsCache();
   });
 
   afterEach(() => {
@@ -27,6 +34,8 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     delete process.env.TURNSTILE_SECRET_KEY;
     delete process.env.VERCEL;
     delete process.env.TRUST_X_REAL_IP;
+    fallbackShopSettings.delete(GUEST_ORDER_HOURLY_LIMIT_KEY);
+    resetGuestOrderLimitsCache();
   });
 
   it("extracts client IP safely: ignores spoofable x-real-ip unless VERCEL/TRUST_X_REAL_IP is enabled", () => {
@@ -385,6 +394,12 @@ describe("Security Hardening & Anti-Bot Suite", () => {
   });
 
   it("enforces POST /orders 5/min sensitive rate limit for guests while exempting authenticated POS staff", async () => {
+    const ownerToken = createSessionToken(1);
+    await request(app)
+      .put("/staff/guest-order-limits")
+      .set("x-staff-session", ownerToken)
+      .send({ maxOrdersPerHourPerIp: 10 });
+
     const guestIp = "198.51.100.145";
     for (let i = 0; i < 5; i++) {
       const okRes = await request(app)
@@ -415,7 +430,6 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     expect(blockedGuest.status).toBe(429);
 
     // Authenticated staff from the exact same IP is exempt from guest order limits
-    const ownerToken = createSessionToken(1);
     const staffPosRes = await request(app)
       .post("/orders")
       .set("x-test-enforce-ratelimit", "1")
@@ -929,6 +943,148 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     });
     expect(relogin.status).toBe(200);
     expect(ownerToken).toBeTruthy();
+
+    const idx = fallbackUsers.findIndex((u) => u.id === staffId);
+    if (idx >= 0) fallbackUsers.splice(idx, 1);
+  });
+
+  it("allows owner to configure hourly guest order IP limit, enforces ORDER_HOURLY_LIMIT_EXCEEDED, and validates Egyptian mobile numbers", async () => {
+    const ownerToken = createSessionToken(1);
+    const staffId = 9931;
+    fallbackUsers.push({
+      id: staffId,
+      username: "limit_check_staff",
+      fullName: "موظف التحقق",
+      email: "limit_staff@test.local",
+      passwordHash: hashPassword("StaffSecret123"),
+      role: "staff",
+      status: "approved",
+      staffAccess: true,
+      permissions: ["orders"],
+      tokenVersion: 1,
+    });
+    const staffToken = createSessionToken(staffId, undefined, 1);
+
+    // Non-owner staff cannot read or modify guest-order limits
+    expect((await request(app).get("/staff/guest-order-limits").set("x-staff-session", staffToken)).status).toBe(403);
+    expect(
+      (
+        await request(app)
+          .put("/staff/guest-order-limits")
+          .set("x-staff-session", staffToken)
+          .send({ maxOrdersPerHourPerIp: 2 })
+      ).status,
+    ).toBe(403);
+
+    // Bounds validation
+    expect(
+      (
+        await request(app)
+          .put("/staff/guest-order-limits")
+          .set("x-staff-session", ownerToken)
+          .send({ maxOrdersPerHourPerIp: 0 })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await request(app)
+          .put("/staff/guest-order-limits")
+          .set("x-staff-session", ownerToken)
+          .send({ maxOrdersPerHourPerIp: 51 })
+      ).status,
+    ).toBe(400);
+
+    // Owner sets max 2 guest orders/hour/IP
+    const setRes = await request(app)
+      .put("/staff/guest-order-limits")
+      .set("x-staff-session", ownerToken)
+      .send({ maxOrdersPerHourPerIp: 2 });
+    expect(setRes.status).toBe(200);
+    expect(setRes.body.maxOrdersPerHourPerIp).toBe(2);
+    expect(setRes.body.maxOrdersPerDayPerIp).toBe(8);
+
+    const getRes = await request(app).get("/staff/guest-order-limits").set("x-staff-session", ownerToken);
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.maxOrdersPerHourPerIp).toBe(2);
+
+    const floodIp = "198.51.100.210";
+
+    // Strict Egyptian mobile & dummy number validation for public guest orders
+    for (const badPhone of ["01912345678", "9876543210", "01000000000", "01111111111"]) {
+      const badRes = await request(app)
+        .post("/orders")
+        .set("x-forwarded-for", floodIp)
+        .send({
+          customerName: "رقم غير صالح",
+          phoneNumber: badPhone,
+          pickupDate: "2026-04-20",
+          pickupTime: "09:00 م",
+          items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+        });
+      expect(badRes.status).toBe(400);
+    }
+
+    // Valid normalized +20 / Arabic numerals accepted (1st & 2nd pass hourly limit)
+    const firstOk = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-ratelimit", "1")
+      .set("x-forwarded-for", floodIp)
+      .send({
+        customerName: "عميل مصري أول",
+        phoneNumber: "+20 11 2345 6789",
+        pickupDate: "2026-04-20",
+        pickupTime: "09:00 م",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(firstOk.status).toBe(201);
+    expect(firstOk.body.phoneNumber).toBe("01123456789");
+
+    const secondOk = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-ratelimit", "1")
+      .set("x-forwarded-for", floodIp)
+      .send({
+        customerName: "عميل مصري ثاني",
+        phoneNumber: "٠٠٢٠١٢٣٤٥٦٧٨٩٠",
+        pickupDate: "2026-04-20",
+        pickupTime: "09:30 م",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(secondOk.status).toBe(201);
+    expect(secondOk.body.phoneNumber).toBe("01234567890");
+
+    // 3rd guest order from same IP within hour blocked with ORDER_HOURLY_LIMIT_EXCEEDED
+    const thirdBlocked = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-ratelimit", "1")
+      .set("x-forwarded-for", floodIp)
+      .send({
+        customerName: "عميل ثالث محظور",
+        phoneNumber: "01598765432",
+        pickupDate: "2026-04-20",
+        pickupTime: "10:00 م",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(thirdBlocked.status).toBe(429);
+    expect(thirdBlocked.body.code).toBe("ORDER_HOURLY_LIMIT_EXCEEDED");
+
+    // POS/staff order from same IP remains exempt even with cashier placeholder phone
+    const staffBypass = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-ratelimit", "1")
+      .set("x-forwarded-for", floodIp)
+      .set("x-staff-session", staffToken)
+      .send({
+        customerName: "عميل مباشر",
+        phoneNumber: "01000000000",
+        pickupDate: "2026-04-20",
+        pickupTime: "استلام فوري (كاشير)",
+        createdBy: "admin",
+        orderType: "pos",
+        status: "delivered",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(staffBypass.status).toBe(201);
 
     const idx = fallbackUsers.findIndex((u) => u.id === staffId);
     if (idx >= 0) fallbackUsers.splice(idx, 1);

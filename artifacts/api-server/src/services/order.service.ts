@@ -39,6 +39,40 @@ export function toAsciiDigits(input: string): string {
     .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
 }
 
+export function validateEgyptianMobileNumber(rawPhone: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  let digits = toAsciiDigits(String(rawPhone || "")).replace(/\D/g, "");
+  if (digits.startsWith("0020") && digits.length === 14) {
+    digits = `0${digits.slice(4)}`;
+  } else if (digits.startsWith("20") && digits.length === 12) {
+    digits = `0${digits.slice(2)}`;
+  } else if (/^1[0125]\d{8}$/.test(digits)) {
+    digits = `0${digits}`;
+  }
+
+  if (!/^01[0125]\d{8}$/.test(digits)) {
+    return {
+      valid: false,
+      normalized: digits,
+      error: "يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم (يبدأ بـ 010 أو 011 أو 012 أو 015)",
+    };
+  }
+
+  // Reject repeating dummy subscriber sequences (e.g. 01000000000, 01111111111)
+  if (/^01[0125](\d)\1{7}$/.test(digits)) {
+    return {
+      valid: false,
+      normalized: digits,
+      error: "يرجى إدخال رقم موبايل حقيقي للتواصل عند استلام الطلب",
+    };
+  }
+
+  return { valid: true, normalized: digits };
+}
+
 export function maskCustomerName(name: string): string {
   const trimmed = (name || "").trim();
   if (trimmed.length <= 2) return trimmed + "***";

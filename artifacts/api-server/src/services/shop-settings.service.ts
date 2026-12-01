@@ -7,6 +7,10 @@ import {
 } from "./staff-auth.service";
 
 export const DELIVERED_OVERRIDE_KEY = "delivered_order_override_password_hash";
+export const GUEST_ORDER_HOURLY_LIMIT_KEY = "guest_max_orders_per_hour_per_ip";
+export const DEFAULT_GUEST_ORDERS_PER_HOUR = 4;
+export const MIN_GUEST_ORDERS_PER_HOUR = 1;
+export const MAX_GUEST_ORDERS_PER_HOUR = 50;
 
 export const fallbackShopSettings = new Map<
   string,
@@ -18,6 +22,138 @@ export class OverrideValidationError extends Error {
     super(message);
     this.name = "OverrideValidationError";
   }
+}
+
+export class ShopSettingValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ShopSettingValidationError";
+  }
+}
+
+const GUEST_LIMIT_CACHE_TTL_MS = 30_000;
+let cachedGuestOrderLimits: {
+  value: { maxOrdersPerHourPerIp: number; maxOrdersPerDayPerIp: number; updatedAt: string | null };
+  expiresAt: number;
+} | null = null;
+
+export function resetGuestOrderLimitsCache(): void {
+  cachedGuestOrderLimits = null;
+}
+
+function buildGuestLimitsResponse(hourly: number, updatedAt: string | null) {
+  const clamped = Math.min(MAX_GUEST_ORDERS_PER_HOUR, Math.max(MIN_GUEST_ORDERS_PER_HOUR, Math.trunc(hourly)));
+  return {
+    maxOrdersPerHourPerIp: clamped,
+    maxOrdersPerDayPerIp: Math.max(8, clamped * 2),
+    updatedAt,
+  };
+}
+
+export async function getGuestOrderLimits(): Promise<{
+  maxOrdersPerHourPerIp: number;
+  maxOrdersPerDayPerIp: number;
+  updatedAt: string | null;
+}> {
+  if (cachedGuestOrderLimits && Date.now() < cachedGuestOrderLimits.expiresAt) {
+    return cachedGuestOrderLimits.value;
+  }
+
+  let result = buildGuestLimitsResponse(DEFAULT_GUEST_ORDERS_PER_HOUR, null);
+
+  if (process.env.DATABASE_URL) {
+    try {
+      await ensureDatabaseSchema();
+      const [row] = await db
+        .select({
+          value: shopSettingsTable.value,
+          updatedAt: shopSettingsTable.updatedAt,
+        })
+        .from(shopSettingsTable)
+        .where(eq(shopSettingsTable.key, GUEST_ORDER_HOURLY_LIMIT_KEY))
+        .limit(1);
+
+      if (row) {
+        const parsed = Number(row.value);
+        if (Number.isInteger(parsed) && parsed >= MIN_GUEST_ORDERS_PER_HOUR && parsed <= MAX_GUEST_ORDERS_PER_HOUR) {
+          result = buildGuestLimitsResponse(
+            parsed,
+            row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
+          );
+        }
+      }
+      cachedGuestOrderLimits = { value: result, expiresAt: Date.now() + GUEST_LIMIT_CACHE_TTL_MS };
+      return result;
+    } catch (err) {
+      if (!(process.env.NODE_ENV === "test" || process.env.VITEST)) {
+        throw err;
+      }
+    }
+  }
+
+  const mem = fallbackShopSettings.get(GUEST_ORDER_HOURLY_LIMIT_KEY);
+  if (mem) {
+    const parsed = Number(mem.value);
+    if (Number.isInteger(parsed) && parsed >= MIN_GUEST_ORDERS_PER_HOUR && parsed <= MAX_GUEST_ORDERS_PER_HOUR) {
+      result = buildGuestLimitsResponse(parsed, mem.updatedAt);
+    }
+  }
+  cachedGuestOrderLimits = { value: result, expiresAt: Date.now() + GUEST_LIMIT_CACHE_TTL_MS };
+  return result;
+}
+
+export async function setGuestOrderHourlyLimit(rawLimit: unknown): Promise<{
+  maxOrdersPerHourPerIp: number;
+  maxOrdersPerDayPerIp: number;
+  updatedAt: string;
+}> {
+  const numeric = typeof rawLimit === "number" ? rawLimit : Number(rawLimit);
+  if (!Number.isInteger(numeric) || numeric < MIN_GUEST_ORDERS_PER_HOUR || numeric > MAX_GUEST_ORDERS_PER_HOUR) {
+    throw new ShopSettingValidationError(
+      `الحد الأقصى للطلبات في الساعة يجب أن يكون رقماً صحيحاً بين ${MIN_GUEST_ORDERS_PER_HOUR} و ${MAX_GUEST_ORDERS_PER_HOUR}.`,
+    );
+  }
+
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const response = {
+    maxOrdersPerHourPerIp: numeric,
+    maxOrdersPerDayPerIp: Math.max(8, numeric * 2),
+    updatedAt: nowIso,
+  };
+
+  if (process.env.DATABASE_URL) {
+    try {
+      await ensureDatabaseSchema();
+      await db
+        .insert(shopSettingsTable)
+        .values({
+          key: GUEST_ORDER_HOURLY_LIMIT_KEY,
+          value: String(numeric),
+          updatedAt: nowDate,
+        })
+        .onConflictDoUpdate({
+          target: shopSettingsTable.key,
+          set: {
+            value: String(numeric),
+            updatedAt: nowDate,
+          },
+        });
+      cachedGuestOrderLimits = { value: response, expiresAt: Date.now() + GUEST_LIMIT_CACHE_TTL_MS };
+      return response;
+    } catch (err) {
+      if (!(process.env.NODE_ENV === "test" || process.env.VITEST)) {
+        throw err;
+      }
+    }
+  }
+
+  fallbackShopSettings.set(GUEST_ORDER_HOURLY_LIMIT_KEY, {
+    value: String(numeric),
+    updatedAt: nowIso,
+  });
+  cachedGuestOrderLimits = { value: response, expiresAt: Date.now() + GUEST_LIMIT_CACHE_TTL_MS };
+  return response;
 }
 
 export async function getOverridePasswordStatus(): Promise<{

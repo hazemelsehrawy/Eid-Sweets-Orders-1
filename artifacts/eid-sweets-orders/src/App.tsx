@@ -2,12 +2,18 @@ import { createContext, lazy, Suspense, type ReactNode, useContext, useEffect, u
 import { createPortal } from 'react-dom';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import { playOrderChime } from '@/lib/audio';
-import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from '@/lib/format';
+import {
+  formatCairoDisplayDate,
+  formatCurrency,
+  parseOrdersQueryParams,
+  validateEgyptianMobileNumber,
+} from '@/lib/format';
 import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from '@/lib/cart';
 import { aggregateKitchenItems, isCashierOrder, sanitizeCsvCell } from '@/lib/admin-helpers';
 import { getWhatsAppLink } from '@/lib/whatsapp';
 import { PrintableReceipt } from '@/components/receipt/PrintableReceipt';
 import { StaffPortalShareCard, STAFF_PORTAL_PATH } from '@/components/StaffPortalShareCard';
+import { GuestOrderLimitSettingsCard } from '@/components/GuestOrderLimitSettingsCard';
 import { UnifiedAuthContext, useUnifiedAuth } from '@/lib/auth-context';
 import {
   HoneypotField,
@@ -2549,9 +2555,13 @@ function HomePage() {
 
   const botProtection = useFormBotProtection(step === 'details');
 
+  const checkoutPhoneCheck = validateEgyptianMobileNumber(customer.phone);
+
   const orderPayload = {
     customerName: customer.name.trim(),
-    phoneNumber: normalizeDigitsToAscii(customer.phone).trim(),
+    phoneNumber: checkoutPhoneCheck.valid
+      ? checkoutPhoneCheck.normalized
+      : normalizeDigitsToAscii(customer.phone).trim(),
     pickupDate: customer.date,
     pickupTime: customer.time,
     deliveryMethod: customer.deliveryMethod,
@@ -3208,12 +3218,13 @@ function OrderDetails({
   };
 
   const isDelivery = customer.deliveryMethod === 'delivery';
-  const normalizedPhoneDigits = normalizeDigitsToAscii(customer.phone).replace(/\D/g, '');
+  const phoneValidation = validateEgyptianMobileNumber(customer.phone);
+  const showPhoneError = customer.phone.trim().length > 0 && !phoneValidation.valid;
   const valid =
     cartLines.length > 0 &&
     cartLines.length <= 50 &&
     customer.name.trim().length >= 2 &&
-    normalizedPhoneDigits.length >= 10 &&
+    phoneValidation.valid &&
     Boolean(customer.date) &&
     Boolean(customer.time) &&
     (!isDelivery || customer.deliveryAddress.trim().length >= 5);
@@ -3392,6 +3403,14 @@ function OrderDetails({
                 placeholder={t('phonePlaceholder')}
                 className="mt-2 w-full rounded-xl border border-input bg-card px-4 py-3 font-normal outline-none focus:border-primary focus:ring-2 focus:ring-ring/30"
               />
+              {showPhoneError && (
+                <span
+                  data-testid="error-checkout-phone"
+                  className="mt-1.5 block text-xs font-semibold text-destructive"
+                >
+                  {language === 'ar' ? phoneValidation.errorAr : phoneValidation.errorEn}
+                </span>
+              )}
             </label>
 
             {/* Pickup / Delivery Date Categories */}
@@ -7256,7 +7275,11 @@ function KitchenPage() {
   const ordersQuery = useListOrders({ date: selectedDate, limit: 200 } as any);
   const allOrders = Array.isArray(ordersQuery.data) ? ordersQuery.data : [];
   const productionOrders = useMemo(
-    () => allOrders.filter((o) => ['pending', 'accepted', 'preparing', 'ready'].includes(o.status)),
+    () => allOrders.filter((o) => ['accepted', 'preparing', 'ready'].includes(o.status)),
+    [allOrders],
+  );
+  const pendingCount = useMemo(
+    () => allOrders.filter((o) => o.status === 'pending').length,
     [allOrders],
   );
 
@@ -7376,6 +7399,17 @@ function KitchenPage() {
             : `Scheduled orders: ${productionOrders.length}`}
         </span>
       </div>
+
+      {pendingCount > 0 && (
+        <div
+          data-testid="banner-kitchen-pending-excluded"
+          className="mt-4 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs font-semibold text-amber-900 dark:text-amber-300"
+        >
+          {language === 'ar'
+            ? `يوجد ${pendingCount} طلب جديد بانتظار المراجعة — غير مضاف لكميات الخبيز إلا بعد القبول من صفحة الطلبات.`
+            : `${pendingCount} pending order(s) awaiting confirmation — excluded from baking quantities until accepted in Orders.`}
+        </div>
+      )}
 
       {/* Aggregated Totals Grid */}
       <div className="mt-8">
@@ -10118,6 +10152,8 @@ function TeamPage() {
           </div>
 
           <StaffPortalShareCard language={language} />
+
+          <GuestOrderLimitSettingsCard language={language} />
 
           <OverridePasswordSettingsCard language={language} />
 

@@ -70,6 +70,9 @@ import {
   preserveOverrideAuditLines,
   appendOverrideAuditNote,
   OverrideValidationError,
+  getGuestOrderLimits,
+  setGuestOrderHourlyLimit,
+  ShopSettingValidationError,
 } from "../services/shop-settings.service";
 
 import {
@@ -87,6 +90,7 @@ import {
   OrderValidationError,
   escapeLikePattern,
   toAsciiDigits,
+  validateEgyptianMobileNumber,
   maskCustomerName,
   maskPhoneNumber,
   maskDeliveryAddress,
@@ -1306,6 +1310,35 @@ router.delete(
   },
 );
 
+router.get("/staff/guest-order-limits", requireOwner(), async (_req, res, next) => {
+  try {
+    res.setHeader("Cache-Control", "no-store");
+    const limits = await getGuestOrderLimits();
+    res.json(limits);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.put(
+  "/staff/guest-order-limits",
+  requireOwner(),
+  sensitiveRateLimitMiddleware("guest-limits-config"),
+  async (req, res, next) => {
+    try {
+      const maxOrdersPerHourPerIp = req.body?.maxOrdersPerHourPerIp;
+      const updated = await setGuestOrderHourlyLimit(maxOrdersPerHourPerIp);
+      res.json({ success: true, ...updated });
+    } catch (error) {
+      if (error instanceof ShopSettingValidationError) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
 /* ========================================================================== */
 /* CATEGORIES ENDPOINTS                                                       */
 /* ========================================================================== */
@@ -1978,6 +2011,35 @@ router.post("/orders", async (req, res, next) => {
           });
           return;
         }
+
+        const guestLimits = await getGuestOrderLimits();
+        const hourlyRl = await checkDistributedRateLimit(
+          "order_hourly",
+          `orders-h:${ip}`,
+          guestLimits.maxOrdersPerHourPerIp,
+        );
+        applyRateLimitHeaders(res, hourlyRl);
+        if (!hourlyRl.success) {
+          res.status(429).json({
+            code: "ORDER_HOURLY_LIMIT_EXCEEDED",
+            error: `تم الوصول للحد الأقصى للطلبات المسموح بها في الساعة (${guestLimits.maxOrdersPerHourPerIp}). يرجى المحاولة لاحقاً أو التواصل معنا عبر واتساب.`,
+          });
+          return;
+        }
+
+        const dailyRl = await checkDistributedRateLimit(
+          "order_daily",
+          `orders-d:${ip}`,
+          guestLimits.maxOrdersPerDayPerIp,
+        );
+        applyRateLimitHeaders(res, dailyRl);
+        if (!dailyRl.success) {
+          res.status(429).json({
+            code: "ORDER_DAILY_LIMIT_EXCEEDED",
+            error: "تم الوصول للحد الأقصى للطلبات اليومية من نفس الشبكة. يرجى التواصل مع المحل مباشرة.",
+          });
+          return;
+        }
       }
 
       const botCheck = await verifyPublicFormSubmission(req, { expectedAction: "order" });
@@ -2013,17 +2075,20 @@ router.post("/orders", async (req, res, next) => {
       isAuthenticatedStaff && parsedInput.createdBy === "admin" ? "admin" : "guest";
     const isStaff = effectiveCreatedBy === "admin";
 
-    if (!isStaff && normalizedPhone.replace(/\D/g, "").length < 10) {
-      res.status(400).json({
-        error: "يرجى إدخال رقم موبايل صحيح مكون من 10 أرقام على الأقل",
-      });
-      return;
+    let finalPhoneNumber = normalizedPhone;
+    if (!isStaff) {
+      const phoneCheck = validateEgyptianMobileNumber(normalizedPhone);
+      if (!phoneCheck.valid) {
+        res.status(400).json({ error: phoneCheck.error });
+        return;
+      }
+      finalPhoneNumber = phoneCheck.normalized;
     }
 
     const input = {
       ...parsedInput,
       customerName: sanitizeTextInput(parsedInput.customerName, 160),
-      phoneNumber: normalizedPhone,
+      phoneNumber: finalPhoneNumber,
       pickupTime: sanitizeTextInput(parsedInput.pickupTime, 32),
       deliveryMethod,
       deliveryAddress,

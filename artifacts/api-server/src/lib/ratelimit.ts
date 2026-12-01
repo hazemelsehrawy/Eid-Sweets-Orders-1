@@ -3,7 +3,7 @@ import type { Request, Response, NextFunction, RequestHandler } from "express";
 import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 
-export type RateLimitKind = "general" | "sensitive";
+export type RateLimitKind = "general" | "sensitive" | "order_hourly" | "order_daily";
 
 export interface RateLimitResult {
   success: boolean;
@@ -13,9 +13,14 @@ export interface RateLimitResult {
   retryAfterSeconds: number;
 }
 
-const LIMITS: Record<RateLimitKind, { maxRequests: number; windowMs: number; windowStr: "10 s" | "60 s" }> = {
-  general: { maxRequests: 30, windowMs: 10_000, windowStr: "10 s" },
-  sensitive: { maxRequests: 5, windowMs: 60_000, windowStr: "60 s" },
+const LIMITS: Record<
+  RateLimitKind,
+  { maxRequests: number; windowMs: number; windowStr: "10 s" | "60 s" | "1 h" | "24 h"; prefix: string }
+> = {
+  general: { maxRequests: 30, windowMs: 10_000, windowStr: "10 s", prefix: "rl:general" },
+  sensitive: { maxRequests: 5, windowMs: 60_000, windowStr: "60 s", prefix: "rl:sensitive" },
+  order_hourly: { maxRequests: 4, windowMs: 60 * 60 * 1000, windowStr: "1 h", prefix: "rl:order-hourly" },
+  order_daily: { maxRequests: 8, windowMs: 24 * 60 * 60 * 1000, windowStr: "24 h", prefix: "rl:order-daily" },
 };
 
 const MAX_FALLBACK_ENTRIES = 10_000;
@@ -25,7 +30,8 @@ const memoryFallbackStore = new Map<string, number[]>();
 let missingEnvWarned = false;
 let upstashErrorWarned = false;
 let upstashInitRetryAfter = 0;
-let cachedUpstashLimiters: { general: Ratelimit; sensitive: Ratelimit } | null | undefined;
+let cachedUpstashRedis: Redis | null | undefined;
+const cachedUpstashLimiters = new Map<string, Ratelimit>();
 
 function isTestEnv(): boolean {
   return process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
@@ -62,63 +68,73 @@ export function extractClientIp(req: Request): string {
   return normalizeCandidateIp(req.socket?.remoteAddress) || "unknown";
 }
 
-function getUpstashLimiters(): { general: Ratelimit; sensitive: Ratelimit } | null {
-  if (cachedUpstashLimiters) {
-    return cachedUpstashLimiters;
+function getUpstashLimiter(kind: RateLimitKind, maxRequestsOverride?: number): Ratelimit | null {
+  const cfg = LIMITS[kind];
+  const effectiveMax =
+    maxRequestsOverride !== undefined && Number.isInteger(maxRequestsOverride) && maxRequestsOverride > 0
+      ? maxRequestsOverride
+      : cfg.maxRequests;
+  const cacheKey = `${kind}:${effectiveMax}`;
+
+  const existing = cachedUpstashLimiters.get(cacheKey);
+  if (existing) {
+    return existing;
   }
-  if (cachedUpstashLimiters === null && Date.now() < upstashInitRetryAfter) {
+
+  if (cachedUpstashRedis === null && Date.now() < upstashInitRetryAfter) {
     return null;
   }
 
-  const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!cachedUpstashRedis) {
+    const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
+    const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
 
-  if (!url || !token) {
-    if (!missingEnvWarned && !isTestEnv()) {
-      missingEnvWarned = true;
-      console.warn(
-        "⚠️ [RATE LIMIT NOTICE]: UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN not set. Falling back to per-instance in-memory rate limiting.",
-      );
+    if (!url || !token) {
+      if (!missingEnvWarned && !isTestEnv()) {
+        missingEnvWarned = true;
+        console.warn(
+          "⚠️ [RATE LIMIT NOTICE]: UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN not set. Falling back to per-instance in-memory rate limiting.",
+        );
+      }
+      cachedUpstashRedis = null;
+      upstashInitRetryAfter = Number.MAX_SAFE_INTEGER;
+      return null;
     }
-    cachedUpstashLimiters = null;
-    upstashInitRetryAfter = Number.MAX_SAFE_INTEGER;
-    return null;
+
+    try {
+      cachedUpstashRedis = new Redis({ url, token });
+      upstashInitRetryAfter = 0;
+    } catch (err) {
+      if (!upstashErrorWarned) {
+        upstashErrorWarned = true;
+        console.warn("⚠️ [RATE LIMIT NOTICE]: Failed to initialize Upstash Redis client, using memory fallback:", (err as Error).message);
+      }
+      cachedUpstashRedis = null;
+      upstashInitRetryAfter = Date.now() + UPSTASH_RETRY_BACKOFF_MS;
+      return null;
+    }
   }
 
-  try {
-    const redis = new Redis({ url, token });
-    cachedUpstashLimiters = {
-      general: new Ratelimit({
-        redis,
-        limiter: Ratelimit.slidingWindow(LIMITS.general.maxRequests, LIMITS.general.windowStr),
-        prefix: "rl:general",
-        analytics: false,
-      }),
-      sensitive: new Ratelimit({
-        redis,
-        limiter: Ratelimit.slidingWindow(LIMITS.sensitive.maxRequests, LIMITS.sensitive.windowStr),
-        prefix: "rl:sensitive",
-        analytics: false,
-      }),
-    };
-    upstashInitRetryAfter = 0;
-  } catch (err) {
-    if (!upstashErrorWarned) {
-      upstashErrorWarned = true;
-      console.warn("⚠️ [RATE LIMIT NOTICE]: Failed to initialize Upstash Redis client, using memory fallback:", (err as Error).message);
-    }
-    cachedUpstashLimiters = null;
-    upstashInitRetryAfter = Date.now() + UPSTASH_RETRY_BACKOFF_MS;
-  }
+  const limiter = new Ratelimit({
+    redis: cachedUpstashRedis,
+    limiter: Ratelimit.slidingWindow(effectiveMax, cfg.windowStr),
+    prefix: cfg.prefix,
+    analytics: false,
+  });
+  cachedUpstashLimiters.set(cacheKey, limiter);
+  return limiter;
+}
 
-  return cachedUpstashLimiters;
+function getBucketWindowMs(fullKey: string): number {
+  const prefix = fullKey.split(":")[0] as RateLimitKind;
+  return LIMITS[prefix]?.windowMs ?? 120_000;
 }
 
 function pruneMemoryFallback(now: number) {
   if (memoryFallbackStore.size <= MAX_FALLBACK_ENTRIES) return;
   for (const [k, timestamps] of memoryFallbackStore.entries()) {
     const latest = timestamps[timestamps.length - 1] ?? 0;
-    if (now - latest > 120_000) {
+    if (now - latest > getBucketWindowMs(k)) {
       memoryFallbackStore.delete(k);
     }
   }
@@ -132,8 +148,16 @@ function pruneMemoryFallback(now: number) {
   }
 }
 
-function checkMemoryFallback(kind: RateLimitKind, key: string): RateLimitResult {
+function checkMemoryFallback(
+  kind: RateLimitKind,
+  key: string,
+  maxRequestsOverride?: number,
+): RateLimitResult {
   const cfg = LIMITS[kind];
+  const effectiveMax =
+    maxRequestsOverride !== undefined && Number.isInteger(maxRequestsOverride) && maxRequestsOverride > 0
+      ? maxRequestsOverride
+      : cfg.maxRequests;
   const now = Date.now();
   pruneMemoryFallback(now);
 
@@ -141,14 +165,14 @@ function checkMemoryFallback(kind: RateLimitKind, key: string): RateLimitResult 
   const cutoff = now - cfg.windowMs;
   const recent = (memoryFallbackStore.get(fullKey) || []).filter((ts) => ts > cutoff);
 
-  if (recent.length >= cfg.maxRequests) {
+  if (recent.length >= effectiveMax) {
     const oldest = recent[0] ?? now;
     const reset = oldest + cfg.windowMs;
     const retryAfterSeconds = Math.max(1, Math.ceil((reset - now) / 1000));
     memoryFallbackStore.set(fullKey, recent);
     return {
       success: false,
-      limit: cfg.maxRequests,
+      limit: effectiveMax,
       remaining: 0,
       reset,
       retryAfterSeconds,
@@ -159,8 +183,8 @@ function checkMemoryFallback(kind: RateLimitKind, key: string): RateLimitResult 
   memoryFallbackStore.set(fullKey, recent);
   return {
     success: true,
-    limit: cfg.maxRequests,
-    remaining: Math.max(0, cfg.maxRequests - recent.length),
+    limit: effectiveMax,
+    remaining: Math.max(0, effectiveMax - recent.length),
     reset: now + cfg.windowMs,
     retryAfterSeconds: 0,
   };
@@ -173,14 +197,15 @@ function checkMemoryFallback(kind: RateLimitKind, key: string): RateLimitResult 
 export async function checkDistributedRateLimit(
   kind: RateLimitKind,
   identifier: string,
+  maxRequestsOverride?: number,
 ): Promise<RateLimitResult> {
-  const limiters = getUpstashLimiters();
-  if (!limiters) {
-    return checkMemoryFallback(kind, identifier);
+  const limiter = getUpstashLimiter(kind, maxRequestsOverride);
+  if (!limiter) {
+    return checkMemoryFallback(kind, identifier, maxRequestsOverride);
   }
 
   try {
-    const res = await limiters[kind].limit(identifier);
+    const res = await limiter.limit(identifier);
     const now = Date.now();
     const retryAfterSeconds = res.success
       ? 0
@@ -197,13 +222,14 @@ export async function checkDistributedRateLimit(
       upstashErrorWarned = true;
       console.warn("⚠️ [RATE LIMIT NOTICE]: Upstash check failed, falling back to memory:", (err as Error).message);
     }
-    return checkMemoryFallback(kind, identifier);
+    return checkMemoryFallback(kind, identifier, maxRequestsOverride);
   }
 }
 
 export function resetMemoryRateLimitStore(): void {
   memoryFallbackStore.clear();
-  cachedUpstashLimiters = undefined;
+  cachedUpstashLimiters.clear();
+  cachedUpstashRedis = undefined;
   upstashInitRetryAfter = 0;
 }
 

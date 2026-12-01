@@ -100,3 +100,43 @@ export function parseOrdersQueryParams(search: string): {
 
   return parsed;
 }
+
+export function validateEgyptianMobileNumber(rawPhone: string): {
+  valid: boolean;
+  normalized: string;
+  errorAr?: string;
+  errorEn?: string;
+} {
+  let digits = String(rawPhone || '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/\D/g, '');
+
+  if (digits.startsWith('0020') && digits.length === 14) {
+    digits = `0${digits.slice(4)}`;
+  } else if (digits.startsWith('20') && digits.length === 12) {
+    digits = `0${digits.slice(2)}`;
+  } else if (/^1[0125]\d{8}$/.test(digits)) {
+    digits = `0${digits}`;
+  }
+
+  if (!/^01[0125]\d{8}$/.test(digits)) {
+    return {
+      valid: false,
+      normalized: digits,
+      errorAr: 'يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم (010 أو 011 أو 012 أو 015)',
+      errorEn: 'Please enter a valid 11-digit Egyptian mobile number (010, 011, 012, or 015)',
+    };
+  }
+
+  if (/^01[0125](\d)\1{7}$/.test(digits)) {
+    return {
+      valid: false,
+      normalized: digits,
+      errorAr: 'يرجى إدخال رقم موبايل حقيقي للتواصل عند استلام الطلب',
+      errorEn: 'Please enter a real mobile number so we can reach you about your order',
+    };
+  }
+
+  return { valid: true, normalized: digits };
+}

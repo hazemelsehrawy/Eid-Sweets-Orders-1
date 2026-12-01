@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { getHijriDateInfo, formatDualDate, getUpcomingEidMilestones } from "./hijri";
 import { playOrderChime, unlockAudioContext } from "./audio";
-import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from "./format";
+import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams, validateEgyptianMobileNumber } from "./format";
 import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from "./cart";
 import { aggregateKitchenItems, formatReceiptPickupTime, isCashierOrder, sanitizeCsvCell } from "./admin-helpers";
 import { getWhatsAppLink } from "./whatsapp";
@@ -355,5 +355,17 @@ describe("Cart Sanitization, Half-Kilo Parity, Hijri Boundaries & WhatsApp", () 
     expect(compiled).toBe(
       "مرحباً أحمد $$ $& {الرابط} {الهاتف} رابطنا https://fetoh.example ورقمك 010$$1234567",
     );
+  });
+
+  it("validates Egyptian mobile numbers strictly and rejects repeating dummy numbers", () => {
+    expect(validateEgyptianMobileNumber("01012345678")).toEqual({ valid: true, normalized: "01012345678" });
+    expect(validateEgyptianMobileNumber("+20 11-2345-6789")).toEqual({ valid: true, normalized: "01123456789" });
+    expect(validateEgyptianMobileNumber("٠٠٢٠١٥١٢٣٤٥٦٧٨")).toEqual({ valid: true, normalized: "01512345678" });
+
+    expect(validateEgyptianMobileNumber("01912345678").valid).toBe(false);
+    expect(validateEgyptianMobileNumber("9876543210").valid).toBe(false);
+    expect(validateEgyptianMobileNumber("01000000000").valid).toBe(false);
+    expect(validateEgyptianMobileNumber("01111111111").valid).toBe(false);
+    expect(validateEgyptianMobileNumber("01222222222").valid).toBe(false);
   });
 });
