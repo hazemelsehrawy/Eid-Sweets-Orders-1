@@ -352,5 +352,16 @@
   "pickupBadge": "استلام",
   "deliveryBadge": "توصيل",
   "copyAddress": "نسخ العنوان",
-  "addressCopied": "تم نسخ العنوان"
+  "addressCopied": "تم نسخ العنوان",
+  "cashOnDelivery": "نقداً عند التوصيل",
+  "unpaidDeliveryNotice": "غير مدفوع (يُسدد عند التوصيل + مصاريف المندوب)",
+  "keepOrderNumberDelivery": "يرجى الاحتفاظ برقم الطلب لمتابعة التوصيل والمطابقة مع المندوب.",
+  "requestSentDelivery": "طلبك وصل لفريق المحل. احتفظ برقم الطلب وسنتواصل معك لتأكيد التوصيل.",
+  "printDeliveryReceipt": "طباعة إيصال التوصيل",
+  "deliveryDetailsBtn": "تفاصيل التوصيل والاستلام",
+  "selectDeliveryDay": "اختر اليوم المناسب للتوصيل:",
+  "selectPickupDay": "اختر اليوم المناسب للاستلام:",
+  "deliveryScheduledBadge": "سيتم التوصيل إلى عنوانك المسجل",
+  "orderDeclinedTitle": "تم رفض الطلب",
+  "orderDeclinedHint": "يرجى التواصل مع المحل للمزيد من التفاصيل أو عمل طلب جديد."
 }

@@ -30,6 +30,15 @@ export function escapeLikePattern(pattern: string): string {
   return pattern.replace(/[\\%_]/g, "\\$&");
 }
 
+/**
+ * Normalizes Arabic-Indic (٠-٩) and Extended Arabic-Indic / Persian (۰-۹) digits to ASCII 0-9.
+ */
+export function toAsciiDigits(input: string): string {
+  return String(input || "")
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
 export function maskCustomerName(name: string): string {
   const trimmed = (name || "").trim();
   if (trimmed.length <= 2) return trimmed + "***";
@@ -37,9 +46,9 @@ export function maskCustomerName(name: string): string {
 }
 
 export function maskPhoneNumber(phone: string): string {
-  const clean = (phone || "").replace(/\D/g, "");
+  const clean = toAsciiDigits(phone || "").replace(/\D/g, "");
   if (clean.length < 7) return "***";
-  return clean.slice(0, 3) + "****" + clean.slice(-4);
+  return "*******" + clean.slice(-3);
 }
 
 export function maskDeliveryAddress(address: string | null | undefined): string {
@@ -132,7 +141,7 @@ export interface FallbackOrder {
 export const fallbackOrders: FallbackOrder[] = [];
 let nextFallbackOrderId = 0;
 
-// INV-05: Scope getActiveReservations by category IDs when provided
+// INV-05 & PERF: Aggregate active reservations directly in SQL instead of streaming all rows into Node
 export async function getActiveReservations(
   dbExecutor?: any,
   filterCategoryIds?: number[],
@@ -142,25 +151,25 @@ export async function getActiveReservations(
   if (dbExecutor || process.env.DATABASE_URL) {
     try {
       const executor = dbExecutor || db;
-      let query = executor
-        .select({
-          categoryId: orderItemsTable.categoryId,
-          unit: orderItemsTable.unit,
-          quantity: orderItemsTable.quantity,
-        })
-        .from(orderItemsTable)
-        .innerJoin(ordersTable, eq(orderItemsTable.orderId, ordersTable.id));
-
       const conditions = [inArray(ordersTable.status, [...ACTIVE_ORDER_STATUSES])];
       if (filterCategoryIds && filterCategoryIds.length > 0) {
         conditions.push(inArray(orderItemsTable.categoryId, filterCategoryIds));
       }
 
-      const activeRows = await query.where(and(...conditions));
+      const activeRows = await executor
+        .select({
+          categoryId: orderItemsTable.categoryId,
+          unit: orderItemsTable.unit,
+          totalQty: sql<string>`coalesce(sum(${orderItemsTable.quantity}::numeric), 0)`,
+        })
+        .from(orderItemsTable)
+        .innerJoin(ordersTable, eq(orderItemsTable.orderId, ordersTable.id))
+        .where(and(...conditions))
+        .groupBy(orderItemsTable.categoryId, orderItemsTable.unit);
 
       for (const row of activeRows) {
         const current = result.get(row.categoryId) || { regular: 0, halfKilo: 0 };
-        const qty = numberValue(row.quantity);
+        const qty = numberValue(row.totalQty);
         if (row.unit === "half_kilo") {
           current.halfKilo = Number((current.halfKilo + qty).toFixed(2));
         } else {
@@ -171,6 +180,9 @@ export async function getActiveReservations(
       return result;
     } catch (err) {
       console.error("getActiveReservations DB error:", err);
+      if (dbExecutor || !(process.env.NODE_ENV === "test" || process.env.VITEST)) {
+        throw err;
+      }
     }
   }
 

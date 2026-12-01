@@ -108,7 +108,7 @@ describe("API HTTP Integration Tests (Supertest)", () => {
     expect(res.body.error).toContain("اسم المستخدم مطلوب");
   });
 
-  it("SEC-06: POST /staff/login - successful owner login sets SameSite=Strict cookie", async () => {
+  it("SEC-06: POST /staff/login - successful owner login sets HttpOnly SameSite=Strict cookie without leaking raw token in JSON", async () => {
     const res = await request(app).post("/staff/login").send({
       username: "admin",
       password: ADMIN_INITIAL_PASSWORD,
@@ -117,7 +117,7 @@ describe("API HTTP Integration Tests (Supertest)", () => {
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.token).toBeDefined();
+    expect(res.body.token).toBeUndefined();
 
     const rawCookies = res.headers["set-cookie"];
     const cookies: string[] = Array.isArray(rawCookies)
@@ -596,14 +596,22 @@ describe("Staff User Workflow & Security Audit Regressions", () => {
     expect(patchRes.status).toBe(200);
     expect(patchRes.body.permissions).toEqual(["orders"]);
 
-    // 4. Login via email with mixed case works & returns token
+    // 4. Login via email with mixed case sets HttpOnly cookie (without leaking token in JSON)
     const emailLogin = await request(app).post("/staff/login").send({
       username: "NOUR@FETOH.TEST",
       password: "Password123",
       role: "staff",
     });
     expect(emailLogin.status).toBe(200);
-    const staffToken = emailLogin.body.token;
+    expect(emailLogin.body.token).toBeUndefined();
+    const rawCookies = emailLogin.headers["set-cookie"];
+    const cookieList: string[] = Array.isArray(rawCookies)
+      ? rawCookies
+      : typeof rawCookies === "string"
+      ? [rawCookies]
+      : [];
+    const staffCookieEntry = cookieList.find((c) => c.startsWith("staff_session=")) || "";
+    const staffToken = decodeURIComponent(staffCookieEntry.split(";")[0].replace(/^staff_session=/, ""));
     expect(staffToken).toBeTruthy();
 
     // 5. Authenticate exclusively with x-staff-session (no Authorization header or cookie)
@@ -1204,14 +1212,13 @@ describe("Collected Order Override Password Protection", () => {
     expect(pickupOrderRes.body.deliveryMethod).toBe("pickup");
     expect(pickupOrderRes.body.deliveryAddress).toBeNull();
 
-    // 4. Public /orders/track returns deliveryMethod + masked deliveryAddress
+    // 4. Public /orders/track returns deliveryMethod without exposing raw deliveryAddress
     const trackRes = await request(app)
       .get("/orders/track")
       .query({ orderNumber: deliveryOrderRes.body.orderNumber });
     expect(trackRes.status).toBe(200);
     expect(trackRes.body[0].deliveryMethod).toBe("delivery");
-    expect(trackRes.body[0].deliveryAddress).toContain("***");
-    expect(trackRes.body[0].deliveryAddress).not.toContain("عمارة 14");
+    expect(trackRes.body[0].deliveryAddress).toBeNull();
 
     // 5. Admin /orders?deliveryMethod=delivery returns only delivery orders & searches by address
     const filterDeliveryRes = await request(app)
@@ -1255,5 +1262,158 @@ describe("Collected Order Override Password Protection", () => {
     expect(exportRes.text).toContain("طريقة الاستلام");
     expect(exportRes.text).toContain("عنوان التوصيل");
     expect(exportRes.text).toContain("توصيل للمنزل");
+  });
+
+  it("Customer Security & Validation: blocks inactive items, cross-unit substitution, oversized/fractional discrete qty, wildcard tracking, and revokes tokens on password change", async () => {
+    const owner = fallbackUsers.find((u) => u.role === "owner")!;
+    const ownerToken = createSessionToken(owner.id, undefined, owner.tokenVersion ?? 1);
+
+    // 1. Soft-deleted / inactive category cannot be ordered
+    const catRes = await request(app)
+      .post("/categories")
+      .set("x-staff-session", ownerToken)
+      .send({
+        name: "صنف مؤقت للاختبار",
+        unit: "box",
+        pricePerUnit: 250,
+        stockQuantity: 20,
+      });
+    expect(catRes.status).toBe(201);
+    const tempCatId = catRes.body.id;
+
+    const delCatRes = await request(app)
+      .delete(`/categories/${tempCatId}`)
+      .set("x-staff-session", ownerToken);
+    expect(delCatRes.status).toBe(204);
+
+    const inactiveOrderRes = await request(app).post("/orders").send({
+      customerName: "اختبار صنف محذوف",
+      phoneNumber: "01077778888",
+      pickupDate: "2026-04-20",
+      pickupTime: "12:00",
+      items: [{ categoryId: tempCatId, quantity: 1, unit: "box" }],
+    });
+    expect(inactiveOrderRes.status).toBe(409);
+
+    // 2. Cross-unit substitution and fractional discrete quantities rejected
+    // Category 3 is unit: "box"
+    const crossUnitRes = await request(app).post("/orders").send({
+      customerName: "اختبار تبديل وحدة",
+      phoneNumber: "01077778889",
+      pickupDate: "2026-04-20",
+      pickupTime: "12:00",
+      items: [{ categoryId: 3, quantity: 1, unit: "kilo" }],
+    });
+    expect(crossUnitRes.status).toBe(409);
+
+    const fractionalBoxRes = await request(app).post("/orders").send({
+      customerName: "اختبار كمية كسرية",
+      phoneNumber: "01077778890",
+      pickupDate: "2026-04-20",
+      pickupTime: "12:00",
+      items: [{ categoryId: 3, quantity: 1.5, unit: "box" }],
+    });
+    expect(fractionalBoxRes.status).toBe(409);
+
+    const oversizedQtyRes = await request(app).post("/orders").send({
+      customerName: "اختبار كمية كبيرة جداً",
+      phoneNumber: "01077778891",
+      pickupDate: "2026-04-20",
+      pickupTime: "12:00",
+      items: [{ categoryId: 1, quantity: 1001, unit: "kilo" }],
+    });
+    expect(oversizedQtyRes.status).toBe(400);
+
+    // 3. Arabic-Indic phone normalization + # prefix stripping + wildcard block + AND logic on /orders/track
+    const arabicPhoneOrder = await request(app).post("/orders").send({
+      customerName: "عميل أرقام عربية",
+      phoneNumber: "٠١٠٣٣٣٣٤٤٤٤",
+      pickupDate: "2026-04-21",
+      pickupTime: "14:00",
+      items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+    });
+    expect(arabicPhoneOrder.status).toBe(201);
+    expect(arabicPhoneOrder.body.phoneNumber).toBe("01033334444");
+
+    const wildcardRes = await request(app).get("/orders/track").query({ orderNumber: "%" });
+    expect(wildcardRes.status).toBe(400);
+
+    const hashPrefixRes = await request(app)
+      .get("/orders/track")
+      .query({ orderNumber: `#${arabicPhoneOrder.body.orderNumber}` });
+    expect(hashPrefixRes.status).toBe(200);
+    expect(hashPrefixRes.body.length).toBe(1);
+    expect(hashPrefixRes.body[0].shiftId).toBeUndefined();
+    expect(hashPrefixRes.body[0].deliveredByUserId).toBeUndefined();
+
+    const arabicTrackPhoneRes = await request(app)
+      .get("/orders/track")
+      .query({ phone: "٠١٠٣٣٣٣٤٤٤٤" });
+    expect(arabicTrackPhoneRes.status).toBe(200);
+    expect(arabicTrackPhoneRes.body.some((o: any) => o.orderNumber === arabicPhoneOrder.body.orderNumber)).toBe(true);
+
+    const mismatchedAndRes = await request(app)
+      .get("/orders/track")
+      .query({ orderNumber: arabicPhoneOrder.body.orderNumber, phone: "01099990000" });
+    expect(mismatchedAndRes.status).toBe(200);
+    expect(mismatchedAndRes.body).toEqual([]);
+
+    // 4. Public /categories strips internal stock/threshold/reservation details; staff receives full metrics
+    const pubCatsRes = await request(app).get("/categories");
+    expect(pubCatsRes.status).toBe(200);
+    expect(pubCatsRes.body[0].availableStock).toBeDefined();
+    expect(pubCatsRes.body[0].stockQuantity).toBeUndefined();
+    expect(pubCatsRes.body[0].reservedStock).toBeUndefined();
+
+    const staffCatsRes = await request(app)
+      .get("/categories")
+      .set("x-staff-session", ownerToken);
+    expect(staffCatsRes.status).toBe(200);
+    expect(staffCatsRes.body[0].stockQuantity).toBeDefined();
+
+    // 5. GET /orders clamps invalid limit/offset cleanly
+    const badLimitRes = await request(app)
+      .get("/orders")
+      .set("x-staff-session", ownerToken)
+      .query({ limit: "-5" });
+    expect(badLimitRes.status).toBe(400);
+
+    // 6. Token version revocation when staff credentials are updated
+    const staffUsername = `revtest_${Date.now()}`;
+    await request(app).post("/staff/register").send({
+      fullName: "موظف إلغاء الجلسة",
+      username: staffUsername,
+      password: "Password123!",
+    });
+    const usersList = await request(app)
+      .get("/staff/users")
+      .set("x-staff-session", ownerToken);
+    const createdStaff = usersList.body.find((u: any) => u.username === staffUsername);
+    await request(app)
+      .patch(`/staff/users/${createdStaff.userId}`)
+      .set("x-staff-session", ownerToken)
+      .send({ staffAccess: true, permissions: ["orders"], status: "approved" });
+
+    const staffLoginRes = await request(app).post("/staff/login").send({
+      username: staffUsername,
+      password: "Password123!",
+      role: "staff",
+    });
+    expect(staffLoginRes.status).toBe(200);
+    const staffCookie = (Array.isArray(staffLoginRes.headers["set-cookie"])
+      ? staffLoginRes.headers["set-cookie"][0]
+      : staffLoginRes.headers["set-cookie"] || ""
+    ).split(";")[0];
+
+    await request(app)
+      .patch(`/staff/users/${createdStaff.userId}/credentials`)
+      .set("x-staff-session", ownerToken)
+      .send({ newPassword: "NewPassword456!" });
+
+    const revokedRes = await request(app)
+      .get("/staff/access")
+      .set("Cookie", staffCookie);
+    expect(revokedRes.status).toBe(200);
+    expect(revokedRes.body.staffAccess).toBe(false);
   });
 });

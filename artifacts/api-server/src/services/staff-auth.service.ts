@@ -61,22 +61,32 @@ export function getStaffRole(user: Awaited<ReturnType<typeof clerkClient.users.g
   return "none";
 }
 
-// SEC-01: Safe SESSION_SECRET initialization (failsafe fallback to prevent serverless boot crashes)
+export const isSessionSecretConfigured = Boolean(
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 32,
+);
+
+// SEC-01: Never fall back to a known static string in production
 export const SESSION_SECRET: string = (() => {
-  const secret = process.env.SESSION_SECRET;
+  const secret = process.env.SESSION_SECRET?.trim();
   if (!secret) {
-    if (process.env.NODE_ENV === "production") {
-      console.warn(
-        "⚠️ [SECURITY NOTICE]: SESSION_SECRET environment variable is missing in production. Using fallback secret to prevent serverless function crash.",
+    if (process.env.NODE_ENV === "production" && !process.env.VITEST) {
+      console.error(
+        "🚨 [SECURITY ALERT]: SESSION_SECRET is missing in production! Using ephemeral per-boot CSPRNG secret.",
       );
+      return crypto.randomBytes(32).toString("hex");
     }
-    return "eid-sweets-staff-session-secret-key-change-in-production-secure";
+    return "eid-sweets-dev-session-secret-not-for-production-use";
   }
   if (process.env.NODE_ENV === "production" && secret.length < 32) {
     console.warn("⚠️ [SECURITY NOTICE]: SESSION_SECRET should be at least 32 characters in production.");
   }
   return secret;
 })();
+
+export const FORM_TOKEN_SECRET: string = crypto
+  .createHmac("sha256", SESSION_SECRET)
+  .update("domain:form-token:v1")
+  .digest("hex");
 
 // SEC-04: Secure initial password fallback
 export const ADMIN_INITIAL_PASSWORD =
@@ -173,32 +183,49 @@ export function createSessionToken(
   return Buffer.from(`${payload}:${hmac}`).toString("base64");
 }
 
-export function verifySessionToken(token: string, secret: string = SESSION_SECRET): number | null {
+export function verifySessionTokenPayload(
+  token: string,
+  secret: string = SESSION_SECRET,
+): { userId: number; tokenVersion: number } | null {
   try {
     const cleanToken = token.trim().replace(/^Bearer\s+/i, "");
     const raw = Buffer.from(cleanToken, "base64").toString("utf-8");
     const parts = raw.split(":");
     if (parts.length < 3) return null;
-    const [userIdStr, timestampStr] = parts;
+    const [userIdStr, timestampStr, tokenVersionStr] = parts;
     const hmac = parts[parts.length - 1];
     const payload = parts.slice(0, -1).join(":");
 
     if (!userIdStr || !timestampStr || !hmac) return null;
+    const userId = parseInt(userIdStr, 10);
     const tokenTime = parseInt(timestampStr, 10);
+    const tokenVersion = parts.length >= 4 && tokenVersionStr ? parseInt(tokenVersionStr, 10) : 1;
     const MAX_SESSION_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days TTL
-    if (isNaN(tokenTime) || Date.now() - tokenTime > MAX_SESSION_AGE || tokenTime > Date.now() + 60_000) {
+    if (
+      !Number.isInteger(userId) ||
+      userId <= 0 ||
+      !Number.isInteger(tokenVersion) ||
+      tokenVersion < 1 ||
+      isNaN(tokenTime) ||
+      Date.now() - tokenTime > MAX_SESSION_AGE ||
+      tokenTime > Date.now() + 60_000
+    ) {
       return null;
     }
     const expectedHmac = crypto.createHmac("sha256", secret).update(payload).digest("hex");
     const hmacBuf = Buffer.from(hmac);
     const expectedBuf = Buffer.from(expectedHmac);
     if (hmacBuf.length === expectedBuf.length && crypto.timingSafeEqual(hmacBuf, expectedBuf)) {
-      return parseInt(userIdStr, 10);
+      return { userId, tokenVersion };
     }
   } catch {
     return null;
   }
   return null;
+}
+
+export function verifySessionToken(token: string, secret: string = SESSION_SECRET): number | null {
+  return verifySessionTokenPayload(token, secret)?.userId ?? null;
 }
 
 export interface FallbackUser {
@@ -211,6 +238,7 @@ export interface FallbackUser {
   status: "approved" | "pending";
   staffAccess: boolean;
   permissions: StaffPermission[];
+  tokenVersion?: number;
 }
 
 export const fallbackUsers: FallbackUser[] = [
@@ -224,6 +252,7 @@ export const fallbackUsers: FallbackUser[] = [
     status: "approved",
     staffAccess: true,
     permissions: allStaffPermissions,
+    tokenVersion: 1,
   },
 ];
 
@@ -287,13 +316,17 @@ export async function getAuthenticatedUser(
   const sessionToken = cookieToken || staffHeaderToken || authHeaderToken;
 
   if (sessionToken) {
-    const userId = verifySessionToken(sessionToken);
-    if (userId !== null) {
+    const verified = verifySessionTokenPayload(sessionToken);
+    if (verified !== null) {
+      const { userId, tokenVersion } = verified;
       if (process.env.DATABASE_URL) {
         try {
           const rows = await db.select().from(usersTable).where(eq(usersTable.id, userId)).limit(1);
           if (rows.length > 0) {
             const user = rows[0];
+            if ((user.tokenVersion ?? 1) !== tokenVersion) {
+              return null;
+            }
             const permissions = (user.permissions as StaffPermission[]) || [];
             return {
               id: String(user.id),
@@ -311,7 +344,7 @@ export async function getAuthenticatedUser(
         } catch (err) {
           if (process.env.NODE_ENV === "test" || process.env.VITEST) {
             const found = fallbackUsers.find((u) => u.id === userId);
-            if (found) {
+            if (found && (found.tokenVersion ?? 1) === tokenVersion) {
               return {
                 id: String(found.id),
                 publicMetadata: {
@@ -331,7 +364,7 @@ export async function getAuthenticatedUser(
         }
       } else {
         const found = fallbackUsers.find((u) => u.id === userId);
-        if (found) {
+        if (found && (found.tokenVersion ?? 1) === tokenVersion) {
           return {
             id: String(found.id),
             publicMetadata: {

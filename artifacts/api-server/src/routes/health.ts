@@ -3,6 +3,7 @@ import { HealthCheckResponse } from "@workspace/api-zod";
 import { db } from "@workspace/db";
 import { categoriesTable, ordersTable } from "@workspace/db/schema";
 import { sql } from "drizzle-orm";
+import { getAuthenticatedUser, isOwner } from "../services/staff-auth.service";
 
 const router: IRouter = Router();
 
@@ -11,10 +12,14 @@ router.get("/healthz", (_req, res) => {
   res.json(data);
 });
 
-router.get("/db-status", async (_req, res) => {
+router.get("/db-status", async (req, res) => {
   const isProd = process.env.NODE_ENV === "production";
   const dbUrl = process.env.DATABASE_URL || "";
   const isConfigured = Boolean(dbUrl);
+  const authUser = await getAuthenticatedUser(req).catch(() => null);
+  const isOwnerUser = Boolean(authUser && isOwner(authUser));
+  const includeDetails = isOwnerUser || !isProd;
+
   let isConnected = false;
   let errorMsg: string | null = null;
   let categoriesCount = 0;
@@ -22,23 +27,28 @@ router.get("/db-status", async (_req, res) => {
   let maskedHost = "";
 
   if (isConfigured) {
-    try {
-      const parsed = new URL(dbUrl.replace(/^postgresql:/, "http:"));
-      maskedHost = parsed.host;
-    } catch {}
+    if (includeDetails) {
+      try {
+        const parsed = new URL(dbUrl.replace(/^postgresql:/, "http:"));
+        maskedHost = parsed.host;
+      } catch {}
+    }
 
     try {
-      const catRows = await db.select({ count: sql<number>`count(*)` }).from(categoriesTable);
-      categoriesCount = Number(catRows[0]?.count ?? 0);
-      const ordRows = await db.select({ count: sql<number>`count(*)` }).from(ordersTable);
-      ordersCount = Number(ordRows[0]?.count ?? 0);
+      await db.execute(sql`SELECT 1`);
       isConnected = true;
+      if (includeDetails) {
+        const catRows = await db.select({ count: sql<number>`count(*)` }).from(categoriesTable);
+        categoriesCount = Number(catRows[0]?.count ?? 0);
+        const ordRows = await db.select({ count: sql<number>`count(*)` }).from(ordersTable);
+        ordersCount = Number(ordRows[0]?.count ?? 0);
+      }
     } catch (err) {
       errorMsg = (err as Error).message;
     }
   }
 
-  if (isProd) {
+  if (!includeDetails) {
     res.json({
       databaseConfigured: isConfigured,
       databaseConnected: isConnected,
@@ -50,16 +60,11 @@ router.get("/db-status", async (_req, res) => {
   res.json({
     databaseConfigured: isConfigured,
     databaseConnected: isConnected,
-    databaseHost: maskedHost || (isConfigured ? "configured" : "NOT SET (Check Vercel Environment Variables)"),
+    databaseHost: maskedHost || (isConfigured ? "configured" : "NOT SET (Check Environment Variables)"),
     categoriesCount,
     ordersCount,
     isVercel: Boolean(process.env.VERCEL),
     error: errorMsg,
-    hint: !isConfigured
-      ? "DATABASE_URL is missing in Vercel. Go to Vercel Dashboard -> Project Settings -> Environment Variables and add DATABASE_URL."
-      : !isConnected
-      ? "DATABASE_URL is set but failed to connect to Supabase: " + errorMsg
-      : "Supabase is fully connected and functioning on Vercel!",
   });
 });
 

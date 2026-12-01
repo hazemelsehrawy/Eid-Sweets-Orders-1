@@ -358,20 +358,6 @@ export async function customFetch<T = unknown>(
     }
   }
 
-  if (typeof window !== "undefined") {
-    try {
-      const staffToken = localStorage.getItem("staff_token");
-      if (staffToken) {
-        if (!headers.has("x-staff-session")) {
-          headers.set("x-staff-session", staffToken);
-        }
-        if (!headers.has("authorization")) {
-          headers.set("authorization", `Bearer ${staffToken}`);
-        }
-      }
-    } catch {}
-  }
-
   const requestInfo = { method, url: resolveUrl(input) };
 
   const response = await fetch(input, { credentials: init.credentials ?? "include", ...init, method, headers });

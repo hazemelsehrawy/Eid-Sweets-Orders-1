@@ -781,11 +781,13 @@ describe("Inventory & Order Lifecycle (Physical Stock vs Active Reservations)", 
         select: () => ({
           from: () => ({
             innerJoin: () => ({
-              where: async () => [
-                { categoryId: 1, unit: "kilo", quantity: "3.5" },
-                { categoryId: 1, unit: "half_kilo", quantity: "2" },
-                { categoryId: 2, unit: "kilo", quantity: "5" },
-              ],
+              where: () => ({
+                groupBy: async () => [
+                  { categoryId: 1, unit: "kilo", totalQty: "3.5" },
+                  { categoryId: 1, unit: "half_kilo", totalQty: "2" },
+                  { categoryId: 2, unit: "kilo", totalQty: "5" },
+                ],
+              }),
             }),
           }),
         }),

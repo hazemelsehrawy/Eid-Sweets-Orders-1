@@ -120,12 +120,18 @@ globalThis.__dirname = __bannerPath.dirname(globalThis.__filename);
   });
 
   // Bundle Vercel Serverless Function entrypoint into api/index.js
+  // (logger.ts disables pino-pretty when NODE_ENV === "production", so no pino-pretty transport workers are needed in api/)
   const projectRoot = path.resolve(artifactDir, "../..");
   const apiDir = path.resolve(projectRoot, "api");
+  await rm(path.resolve(apiDir, "pino-file.js"), { force: true });
+  await rm(path.resolve(apiDir, "pino-pretty.js"), { force: true });
+  await rm(path.resolve(apiDir, "pino-worker.js"), { force: true });
+  await rm(path.resolve(apiDir, "thread-stream-worker.js"), { force: true });
   await esbuild({
     entryPoints: [{ in: path.resolve(artifactDir, "src/app.ts"), out: "index" }],
     platform: "node",
     bundle: true,
+    minify: true,
     format: "esm",
     outdir: apiDir,
     outExtension: { ".js": ".js" },
@@ -135,9 +141,6 @@ globalThis.__dirname = __bannerPath.dirname(globalThis.__filename);
       "pg-native",
     ],
     sourcemap: false,
-    plugins: [
-      esbuildPluginPino({ transports: ["pino-pretty"] }),
-    ],
     banner: {
       js: `import { createRequire as __bannerCrReq } from 'node:module';
 import __bannerPath from 'node:path';

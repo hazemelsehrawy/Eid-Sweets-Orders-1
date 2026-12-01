@@ -1,3 +1,4 @@
+import net from "node:net";
 import type { Request, Response, NextFunction, RequestHandler } from "express";
 import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
@@ -18,37 +19,52 @@ const LIMITS: Record<RateLimitKind, { maxRequests: number; windowMs: number; win
 };
 
 const MAX_FALLBACK_ENTRIES = 10_000;
+const UPSTASH_RETRY_BACKOFF_MS = 60_000;
 const memoryFallbackStore = new Map<string, number[]>();
 
 let missingEnvWarned = false;
 let upstashErrorWarned = false;
+let upstashInitRetryAfter = 0;
 let cachedUpstashLimiters: { general: Ratelimit; sensitive: Ratelimit } | null | undefined;
 
 function isTestEnv(): boolean {
   return process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
 }
 
+function normalizeCandidateIp(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/^::ffff:/i, "");
+  if (!trimmed || trimmed.length > 64) return null;
+  return net.isIP(trimmed) ? trimmed : null;
+}
+
 /**
- * Extracts the real client IP from Vercel/proxy `x-forwarded-for` (first entry)
- * with safe fallbacks to `req.ip` and socket remoteAddress.
+ * Extracts the client IP safely using Vercel/proxy `x-real-ip` or Express's
+ * trust-proxy-derived `req.ip`, falling back to validated rightmost XFF / socket IP.
  */
 export function extractClientIp(req: Request): string {
-  const xff = req.headers["x-forwarded-for"];
-  const rawFirst = Array.isArray(xff)
-    ? xff[0]
-    : typeof xff === "string"
-    ? xff.split(",")[0]
-    : undefined;
+  const realIp = normalizeCandidateIp(
+    Array.isArray(req.headers["x-real-ip"]) ? req.headers["x-real-ip"][0] : req.headers["x-real-ip"],
+  );
+  if (realIp) return realIp;
 
-  const candidate = (rawFirst || req.ip || req.socket?.remoteAddress || "").trim();
-  if (!candidate) return "unknown";
-  // Strip IPv6-mapped IPv4 prefix if present and bound length for key safety
-  return candidate.replace(/^::ffff:/i, "").slice(0, 64) || "unknown";
+  const expressIp = normalizeCandidateIp(req.ip);
+  if (expressIp) return expressIp;
+
+  const xff = req.headers["x-forwarded-for"];
+  const rawXff = Array.isArray(xff) ? xff[xff.length - 1] : typeof xff === "string" ? xff.split(",").pop() : undefined;
+  const xffIp = normalizeCandidateIp(rawXff);
+  if (xffIp) return xffIp;
+
+  return normalizeCandidateIp(req.socket?.remoteAddress) || "unknown";
 }
 
 function getUpstashLimiters(): { general: Ratelimit; sensitive: Ratelimit } | null {
-  if (cachedUpstashLimiters !== undefined) {
+  if (cachedUpstashLimiters) {
     return cachedUpstashLimiters;
+  }
+  if (cachedUpstashLimiters === null && Date.now() < upstashInitRetryAfter) {
+    return null;
   }
 
   const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
@@ -62,6 +78,7 @@ function getUpstashLimiters(): { general: Ratelimit; sensitive: Ratelimit } | nu
       );
     }
     cachedUpstashLimiters = null;
+    upstashInitRetryAfter = Number.MAX_SAFE_INTEGER;
     return null;
   }
 
@@ -81,12 +98,14 @@ function getUpstashLimiters(): { general: Ratelimit; sensitive: Ratelimit } | nu
         analytics: false,
       }),
     };
+    upstashInitRetryAfter = 0;
   } catch (err) {
     if (!upstashErrorWarned) {
       upstashErrorWarned = true;
       console.warn("⚠️ [RATE LIMIT NOTICE]: Failed to initialize Upstash Redis client, using memory fallback:", (err as Error).message);
     }
     cachedUpstashLimiters = null;
+    upstashInitRetryAfter = Date.now() + UPSTASH_RETRY_BACKOFF_MS;
   }
 
   return cachedUpstashLimiters;
@@ -182,6 +201,7 @@ export async function checkDistributedRateLimit(
 export function resetMemoryRateLimitStore(): void {
   memoryFallbackStore.clear();
   cachedUpstashLimiters = undefined;
+  upstashInitRetryAfter = 0;
 }
 
 export function applyRateLimitHeaders(res: Response, result: RateLimitResult): void {

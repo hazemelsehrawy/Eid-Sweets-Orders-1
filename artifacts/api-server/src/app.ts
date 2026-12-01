@@ -64,21 +64,20 @@ app.use(
       try {
         const url = new URL(normalizedOrigin);
 
-        // Local development environments
+        // Local development environments (dev/test only — never in production)
         if (
-          url.hostname === "localhost" ||
-          url.hostname === "127.0.0.1" ||
-          process.env.NODE_ENV !== "production"
+          process.env.NODE_ENV !== "production" &&
+          (url.hostname === "localhost" || url.hostname === "127.0.0.1")
         ) {
           return callback(null, true);
         }
 
-        // Vercel deployment hosts for this project
+        // Exact production / Vercel deployment origins for this project only
         if (
-          (vercelProductionHost && url.host === vercelProductionHost) ||
-          (vercelHost && url.host === vercelHost) ||
-          url.hostname === "fetohcookies.vercel.app" ||
-          url.hostname.endsWith(".vercel.app")
+          url.protocol === "https:" &&
+          ((vercelProductionHost && url.host === vercelProductionHost) ||
+            (vercelHost && url.host === vercelHost) ||
+            url.hostname === "fetohcookies.vercel.app")
         ) {
           return callback(null, true);
         }

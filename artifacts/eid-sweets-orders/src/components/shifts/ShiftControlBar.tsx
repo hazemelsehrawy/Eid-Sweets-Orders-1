@@ -75,8 +75,7 @@ export interface ShiftsOverviewResponse {
 }
 
 export function getStaffAuthHeaders(): Record<string, string> {
-  const token = typeof window !== 'undefined' ? localStorage.getItem('staff_token') : null;
-  return token ? { 'x-staff-session': token, Authorization: `Bearer ${token}` } : {};
+  return {};
 }
 
 export function formatShiftClockTime(iso: string | null | undefined, language: Language = 'ar'): string {

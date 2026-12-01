@@ -64,12 +64,6 @@ function DefaultFallback({ error, resetError }: ErrorFallbackProps) {
           >
             العودة للرئيسية
           </a>
-          <a
-            href="/admin/login"
-            className="rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-bold text-foreground hover:bg-muted"
-          >
-            تسجيل الدخول للإدارة
-          </a>
         </div>
       </div>
     </div>

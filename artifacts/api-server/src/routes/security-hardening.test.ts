@@ -10,12 +10,16 @@ import {
   verifyFormToken,
   verifyTurnstileToken,
   sanitizeTextInput,
+  resetUsedFormTokenNonces,
+  MAX_FORM_TOKEN_AGE_MS,
 } from "../lib/bot-protection";
 import { isBlockedApiUserAgent } from "../middlewares/security";
+import { ADMIN_INITIAL_PASSWORD, createSessionToken } from "../services/staff-auth.service";
 
 describe("Security Hardening & Anti-Bot Suite", () => {
   beforeEach(() => {
     resetMemoryRateLimitStore();
+    resetUsedFormTokenNonces();
   });
 
   afterEach(() => {
@@ -23,20 +27,30 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     delete process.env.TURNSTILE_SECRET_KEY;
   });
 
-  it("extracts client IP from first x-forwarded-for hop with safe fallbacks", () => {
-    const req1 = {
-      headers: { "x-forwarded-for": "203.0.113.5, 10.0.0.1, 10.0.0.2" },
+  it("extracts client IP safely from x-real-ip or Express req.ip, rejecting spoofed XFF strings", () => {
+    const reqRealIp = {
+      headers: {
+        "x-real-ip": "203.0.113.5",
+        "x-forwarded-for": "198.51.100.99",
+      },
       ip: "10.0.0.2",
       socket: { remoteAddress: "127.0.0.1" },
     } as any;
-    expect(extractClientIp(req1)).toBe("203.0.113.5");
+    expect(extractClientIp(reqRealIp)).toBe("203.0.113.5");
 
-    const req2 = {
-      headers: {},
+    const reqExpressIp = {
+      headers: { "x-forwarded-for": "203.0.113.5, 10.0.0.1" },
       ip: "::ffff:198.51.100.7",
       socket: { remoteAddress: "::1" },
     } as any;
-    expect(extractClientIp(req2)).toBe("198.51.100.7");
+    expect(extractClientIp(reqExpressIp)).toBe("198.51.100.7");
+
+    const reqMalformed = {
+      headers: { "x-forwarded-for": "not-an-ip:1234" },
+      ip: "",
+      socket: { remoteAddress: "::ffff:192.0.2.10" },
+    } as any;
+    expect(extractClientIp(reqMalformed)).toBe("192.0.2.10");
   });
 
   it("identifies empty or known malicious/scraper User-Agents while sparing browsers & search crawlers", () => {
@@ -263,5 +277,167 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     expect(publicCatRes.status).toBe(200);
     expect(publicCatRes.headers["cache-control"]).toContain("s-maxage=10");
     expect(publicCatRes.headers["x-content-type-options"]).toBe("nosniff");
+  });
+
+  it("enforces single-use _ft replay protection, expiry, missing token, and Turnstile end-to-end on POST /orders", async () => {
+    process.env.TURNSTILE_SECRET_KEY = "test-turnstile-secret";
+
+    // Missing form token
+    const missingFtRes = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-bot", "1")
+      .send({
+        customerName: "تجربة توكن مفقود",
+        phoneNumber: "01012345678",
+        pickupDate: "2026-04-15",
+        pickupTime: "11:00",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(missingFtRes.status).toBe(400);
+    expect(missingFtRes.body.code).toBe("FORM_TOKEN_MISSING");
+
+    // Expired form token
+    const expiredToken = issueFormToken(Date.now() - MAX_FORM_TOKEN_AGE_MS - 5_000);
+    const expiredRes = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-bot", "1")
+      .send({
+        customerName: "تجربة توكن منتهي",
+        phoneNumber: "01012345678",
+        pickupDate: "2026-04-15",
+        pickupTime: "11:00",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+        _ft: expiredToken,
+      });
+    expect(expiredRes.status).toBe(400);
+    expect(expiredRes.body.code).toBe("FORM_TOKEN_EXPIRED");
+
+    // Valid aged token via x-form-token header, but missing turnstileToken -> 403 TURNSTILE_REQUIRED
+    const agedToken = issueFormToken(Date.now() - 3500);
+    const missingTurnstileRes = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-bot", "1")
+      .set("x-form-token", agedToken)
+      .send({
+        customerName: "تجربة كابتشا مفقودة",
+        phoneNumber: "01012345678",
+        pickupDate: "2026-04-15",
+        pickupTime: "11:00",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(missingTurnstileRes.status).toBe(403);
+    expect(missingTurnstileRes.body.code).toBe("TURNSTILE_REQUIRED");
+
+    // Replaying the same consumed nonce must be rejected as FORM_TOKEN_REPLAYED
+    const replayRes = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-bot", "1")
+      .set("x-form-token", agedToken)
+      .send({
+        customerName: "تجربة إعادة استخدام",
+        phoneNumber: "01012345678",
+        pickupDate: "2026-04-15",
+        pickupTime: "11:00",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(replayRes.status).toBe(400);
+    expect(replayRes.body.code).toBe("FORM_TOKEN_REPLAYED");
+
+    // Full Turnstile siteverify flow on POST /orders
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("Upstream Error", { status: 502 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, action: "order" }), { status: 200 }));
+
+    const upstreamFailRes = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-bot", "1")
+      .send({
+        customerName: "تجربة فشل كلاودفلير",
+        phoneNumber: "01012345678",
+        pickupDate: "2026-04-15",
+        pickupTime: "11:00",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+        _ft: issueFormToken(Date.now() - 3500),
+        turnstileToken: "cf-tok-1",
+      });
+    expect(upstreamFailRes.status).toBe(403);
+    expect(upstreamFailRes.body.code).toBe("TURNSTILE_FAILED");
+
+    const passOrderRes = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-bot", "1")
+      .send({
+        customerName: "عميل متحقق",
+        phoneNumber: "01012345678",
+        pickupDate: "2026-04-15",
+        pickupTime: "11:00",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+        _ft: issueFormToken(Date.now() - 3500),
+        "cf-turnstile-response": "cf-tok-2",
+      });
+    expect(passOrderRes.status).toBe(201);
+  });
+
+  it("enforces POST /orders 5/min sensitive rate limit for guests while exempting authenticated POS staff", async () => {
+    const guestIp = "198.51.100.145";
+    for (let i = 0; i < 5; i++) {
+      const okRes = await request(app)
+        .post("/orders")
+        .set("x-test-enforce-ratelimit", "1")
+        .set("x-forwarded-for", guestIp)
+        .send({
+          customerName: "عميل سريع",
+          phoneNumber: "01012345678",
+          pickupDate: "2026-04-15",
+          pickupTime: "11:00",
+          items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+        });
+      expect(okRes.status).toBe(201);
+    }
+
+    const blockedGuest = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-ratelimit", "1")
+      .set("x-forwarded-for", guestIp)
+      .send({
+        customerName: "عميل سادس",
+        phoneNumber: "01012345678",
+        pickupDate: "2026-04-15",
+        pickupTime: "11:00",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(blockedGuest.status).toBe(429);
+
+    // Authenticated staff from the exact same IP is exempt from guest order limits
+    const ownerToken = createSessionToken(1);
+    const staffPosRes = await request(app)
+      .post("/orders")
+      .set("x-test-enforce-ratelimit", "1")
+      .set("x-forwarded-for", guestIp)
+      .set("x-staff-session", ownerToken)
+      .send({
+        customerName: "عميل مباشر",
+        phoneNumber: "01000000000",
+        pickupDate: "2026-04-15",
+        pickupTime: "فوري (كاشير)",
+        createdBy: "admin",
+        orderType: "pos",
+        status: "delivered",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(staffPosRes.status).toBe(201);
+  });
+
+  it("rejects untrusted *.vercel.app origins in CORS", async () => {
+    const evilRes = await request(app)
+      .get("/categories")
+      .set("Origin", "https://attacker-phish.vercel.app");
+    expect(evilRes.headers["access-control-allow-origin"]).toBeUndefined();
+
+    const legitRes = await request(app)
+      .get("/categories")
+      .set("Origin", "https://fetohcookies.vercel.app");
+    expect(legitRes.headers["access-control-allow-origin"]).toBe("https://fetohcookies.vercel.app");
+    expect(ADMIN_INITIAL_PASSWORD.length).toBeGreaterThan(0);
   });
 });

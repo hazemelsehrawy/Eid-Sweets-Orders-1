@@ -352,5 +352,16 @@
   "pickupBadge": "Pickup",
   "deliveryBadge": "Delivery",
   "copyAddress": "Copy Address",
-  "addressCopied": "Copied"
+  "addressCopied": "Copied",
+  "cashOnDelivery": "Cash on delivery",
+  "unpaidDeliveryNotice": "Unpaid (pay on delivery + courier fee)",
+  "keepOrderNumberDelivery": "Please keep your order number handy to track delivery and confirm with the courier.",
+  "requestSentDelivery": "We have sent your delivery order to our kitchen team. Keep your order number handy while we confirm delivery.",
+  "printDeliveryReceipt": "Print delivery receipt",
+  "deliveryDetailsBtn": "Choose delivery & timing",
+  "selectDeliveryDay": "Select delivery day:",
+  "selectPickupDay": "Select pickup day:",
+  "deliveryScheduledBadge": "Scheduled for delivery to your saved address",
+  "orderDeclinedTitle": "Order declined",
+  "orderDeclinedHint": "Please contact the shop for details or place a new order."
 }

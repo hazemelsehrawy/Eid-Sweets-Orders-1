@@ -1,16 +1,13 @@
-import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, lazy, Suspense, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ClerkProvider, SignIn, SignUp, useClerk, useAuth } from '@clerk/react';
-import { publishableKeyFromHost } from '@clerk/react/internal';
-import { shadcn } from '@clerk/themes';
 import { playOrderChime } from '@/lib/audio';
 import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from '@/lib/format';
+import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from '@/lib/cart';
 import { getWhatsAppLink } from '@/lib/whatsapp';
 import { PrintableReceipt } from '@/components/receipt/PrintableReceipt';
-import { PrintableEmployeeDailyReport } from '@/components/receipt/PrintableEmployeeDailyReport';
 import { StaffPortalShareCard, STAFF_PORTAL_PATH } from '@/components/StaffPortalShareCard';
-import { StaffCredentialsModal } from '@/components/StaffCredentialsModal';
+import { UnifiedAuthContext, useUnifiedAuth } from '@/lib/auth-context';
 import {
   HoneypotField,
   TurnstileWidget,
@@ -96,7 +93,6 @@ import {
   Zap,
   MessageCircle,
 } from 'lucide-react';
-import { WhatsAppBroadcastModal } from '@/components/marketing/WhatsAppBroadcastModal';
 import {
   getHijriDateInfo,
   formatDualDate,
@@ -104,6 +100,25 @@ import {
   useHijriOffset,
   getStoredSightingOffset,
 } from '@/lib/hijri';
+
+const LazyClerkAppShell = lazy(() => import('@/components/ClerkAppShell'));
+const LazyClerkSignInView = lazy(() =>
+  import('@/components/ClerkAppShell').then((m) => ({ default: m.ClerkSignInView })),
+);
+const LazyClerkSignUpView = lazy(() =>
+  import('@/components/ClerkAppShell').then((m) => ({ default: m.ClerkSignUpView })),
+);
+const WhatsAppBroadcastModal = lazy(() =>
+  import('@/components/marketing/WhatsAppBroadcastModal').then((m) => ({ default: m.WhatsAppBroadcastModal })),
+);
+const StaffCredentialsModal = lazy(() =>
+  import('@/components/StaffCredentialsModal').then((m) => ({ default: m.StaffCredentialsModal })),
+);
+const PrintableEmployeeDailyReport = lazy(() =>
+  import('@/components/receipt/PrintableEmployeeDailyReport').then((m) => ({
+    default: m.PrintableEmployeeDailyReport,
+  })),
+);
 import {
   getExportOrdersQueryKey,
   getGetDashboardAnalyticsQueryKey,
@@ -141,6 +156,7 @@ import {
   useUpdateCategory,
   useUpdateOrder,
   useBulkUpdateOrderStatus,
+  ApiError,
 } from '@workspace/api-client-react';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { Toaster } from '@/components/ui/toaster';
@@ -149,97 +165,43 @@ import NotFound from '@/pages/not-found';
 import { Link, Redirect, Route, Router as WouterRouter, Switch, useLocation, useRoute, useSearch } from 'wouter';
 import './index.css';
 
-const queryClient = new QueryClient();
-const rawClerkKey = (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined) || '';
-const clerkPubKey = rawClerkKey
-  ? publishableKeyFromHost(window.location.hostname, rawClerkKey)
-  : '';
-const clerkProxyUrl = import.meta.env.VITE_CLERK_PROXY_URL;
-const basePath = import.meta.env.BASE_URL.replace(/\/$/, '');
-const isClerkEnabled = Boolean(clerkPubKey && clerkPubKey.startsWith('pk_'));
-
-interface SignInResult {
-  success: boolean;
-  error?: string;
-  pendingApproval?: boolean;
-  accountDisabled?: boolean;
-}
-
-interface UnifiedAuthContextType {
-  isLoaded: boolean;
-  isSignedIn: boolean;
-  signOut: (options?: { redirectUrl?: string }) => Promise<void>;
-  signIn: (
-    password?: string,
-    username?: string,
-    role?: 'owner' | 'staff',
-    botMeta?: BotProtectionPayload,
-  ) => Promise<SignInResult>;
-}
-
-const UnifiedAuthContext = createContext<UnifiedAuthContextType>({
-  isLoaded: true,
-  isSignedIn: false,
-  signOut: async () => {},
-  signIn: async () => ({ success: false }),
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: (failureCount, err) => {
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+          return false;
+        }
+        return failureCount < 2;
+      },
+    },
+  },
 });
 
-const useUnifiedAuth = () => useContext(UnifiedAuthContext);
+function extractCleanApiError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    const dataErr =
+      err.data && typeof err.data === 'object' && 'error' in err.data && typeof (err.data as { error?: unknown }).error === 'string'
+        ? (err.data as { error: string }).error
+        : '';
+    if (dataErr.trim()) return dataErr.trim();
+  }
+  if (err && typeof err === 'object' && 'data' in err) {
+    const d = (err as { data?: { error?: unknown } }).data;
+    if (d && typeof d.error === 'string' && d.error.trim()) return d.error.trim();
+  }
+  return fallback;
+}
+const rawClerkKey = ((import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined) || '').trim();
+const clerkProxyUrl = import.meta.env.VITE_CLERK_PROXY_URL;
+const basePath = import.meta.env.BASE_URL.replace(/\/$/, '');
+const isClerkEnabled = Boolean(rawClerkKey && rawClerkKey.startsWith('pk_'));
 
 function stripBase(path: string): string {
   return basePath && path.startsWith(basePath)
     ? path.slice(basePath.length) || '/'
     : path;
 }
-
-const clerkAppearance = {
-  theme: shadcn,
-  cssLayerName: 'clerk',
-  options: {
-    logoPlacement: 'inside' as const,
-    logoLinkUrl: basePath || '/',
-    logoImageUrl: `${window.location.origin}${basePath}/logo.svg`,
-  },
-  variables: {
-    colorPrimary: 'hsl(164 31% 18%)',
-    colorForeground: 'hsl(164 31% 18%)',
-    colorMutedForeground: 'hsl(164 14% 46%)',
-    colorDanger: 'hsl(3 58% 48%)',
-    colorBackground: 'hsl(40 50% 98%)',
-    colorInput: 'hsl(38 44% 95%)',
-    colorInputForeground: 'hsl(164 31% 18%)',
-    colorNeutral: 'hsl(37 25% 84%)',
-    fontFamily: 'Noto Kufi Arabic, Manrope, sans-serif',
-    borderRadius: '0.85rem',
-  },
-  elements: {
-    rootBox: 'w-full flex justify-center',
-    cardBox: 'bg-[hsl(40_50%_98%)] rounded-[28px] w-[440px] max-w-full overflow-hidden border border-[hsl(37_25%_84%)] shadow-[0_18px_45px_hsl(164_31%_18%/0.1)]',
-    card: '!shadow-none !border-0 !bg-transparent !rounded-none',
-    footer: '!shadow-none !border-0 !bg-transparent !rounded-none',
-    headerTitle: 'font-display text-[hsl(164_31%_18%)]',
-    headerSubtitle: 'text-[hsl(164_14%_46%)]',
-    socialButtonsBlockButtonText: 'text-[hsl(164_31%_18%)]',
-    formFieldLabel: 'font-semibold text-[hsl(164_31%_18%)]',
-    footerActionLink: 'font-semibold text-[hsl(9_54%_55%)]',
-    footerActionText: 'text-[hsl(164_14%_46%)]',
-    dividerText: 'text-[hsl(164_14%_46%)]',
-    identityPreviewEditButton: 'text-[hsl(9_54%_55%)]',
-    formFieldSuccessText: 'text-[hsl(153_38%_30%)]',
-    alertText: 'text-[hsl(3_58%_42%)]',
-    logoBox: 'mb-4',
-    logoImage: 'h-10 w-auto',
-    socialButtonsBlockButton: 'border-[hsl(37_25%_84%)] bg-[hsl(40_50%_98%)]',
-    formButtonPrimary: 'bg-[hsl(164_31%_18%)] text-[hsl(39_45%_94%)] hover:bg-[hsl(164_31%_25%)]',
-    formFieldInput: 'border-[hsl(37_25%_84%)] bg-[hsl(38_44%_95%)] text-[hsl(164_31%_18%)]',
-    footerAction: 'border-t border-[hsl(37_25%_84%)]',
-    dividerLine: 'bg-[hsl(37_25%_84%)]',
-    alert: 'border-[hsl(3_58%_48%/0.25)] bg-[hsl(3_58%_48%/0.06)]',
-    otpCodeFieldInput: 'border-[hsl(37_25%_84%)] bg-[hsl(38_44%_95%)]',
-    formFieldRow: 'gap-2',
-    main: 'px-7 pb-7 pt-2',
-  },
-};
 const SWEET_IMAGE_PRESETS = [
   { label: 'كعك العيد', labelEn: 'Kahk', url: 'https://images.unsplash.com/photo-1599785209707-a456fc1337bb?auto=format&fit=crop&w=800&q=80' },
   { label: 'غريبة', labelEn: 'Ghorayeba', url: 'https://images.unsplash.com/photo-1558961363-fa8fdf82db35?auto=format&fit=crop&w=800&q=80' },
@@ -325,11 +287,20 @@ function useLanguage() {
 }
 
 function LanguageProvider({ children }: { children: ReactNode }) {
-  const [language, setLanguageState] = useState<Language>(() => (localStorage.getItem('eid-sweets-language') as Language) || 'ar');
+  const [language, setLanguageState] = useState<Language>(() => {
+    try {
+      const saved = localStorage.getItem('eid-sweets-language');
+      return saved === 'en' ? 'en' : 'ar';
+    } catch {
+      return 'ar';
+    }
+  });
   activeFormattingLanguage = language;
   const setLanguage = (next: Language) => {
     activeFormattingLanguage = next;
-    localStorage.setItem('eid-sweets-language', next);
+    try {
+      localStorage.setItem('eid-sweets-language', next);
+    } catch {}
     setLanguageState(next);
   };
   useEffect(() => {
@@ -448,7 +419,7 @@ function Logo({ light = false }: { light?: boolean }) {
       </div>
       <div>
         <p dir="rtl" className={`font-display text-sm sm:text-lg leading-none whitespace-nowrap ${light ? 'text-[hsl(39_45%_94%)]' : 'text-[hsl(164_31%_18%)]'}`}>حلويات فتوح</p>
-        <p dir="rtl" className={`mt-0.5 sm:mt-1 text-[9px] sm:text-[10px] font-bold ${light ? 'text-[hsl(39_18%_69%)]' : 'text-[hsl(164_14%_46%)]'}`}>{language === 'ar' ? 'حلويات العيد' : 'Eid sweets'}</p>
+        <p dir={language === 'ar' ? 'rtl' : 'ltr'} className={`mt-0.5 sm:mt-1 text-[9px] sm:text-[10px] font-bold ${light ? 'text-[hsl(39_18%_69%)]' : 'text-[hsl(164_14%_46%)]'}`}>{language === 'ar' ? 'حلويات العيد' : 'Eid sweets'}</p>
       </div>
     </div>
   );
@@ -2128,7 +2099,11 @@ function AdminShell({ children }: { children: ReactNode }) {
       />
       <HijriSettingsDialog isOpen={hijriSettingsOpen} onClose={() => setHijriSettingsOpen(false)} />
       <QuickOrderPosModal isOpen={quickPosOpen} onClose={() => setQuickPosOpen(false)} />
-      <WhatsAppBroadcastModal isOpen={whatsAppBroadcastOpen} onClose={() => setWhatsAppBroadcastOpen(false)} language={language} />
+      {whatsAppBroadcastOpen && (
+        <Suspense fallback={null}>
+          <WhatsAppBroadcastModal isOpen={whatsAppBroadcastOpen} onClose={() => setWhatsAppBroadcastOpen(false)} language={language} />
+        </Suspense>
+      )}
       {typeof document !== 'undefined' && signOutConfirmOpen && activeShift && createPortal(
         <div
           role="dialog"
@@ -2229,10 +2204,11 @@ function PublicHeader() {
         <Link
           href="/track"
           data-testid="link-track-order"
-          className="inline-flex items-center justify-center size-8 sm:size-auto sm:min-w-[36px] sm:min-h-[36px] gap-1 rounded-xl text-xs font-semibold text-muted-foreground hover:bg-muted hover:text-foreground sm:px-3 sm:py-2 sm:text-sm"
+          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[36px] sm:min-h-[36px] gap-1 rounded-xl text-xs font-semibold text-muted-foreground hover:bg-muted hover:text-foreground sm:px-3 sm:py-2 sm:text-sm"
           title={t('trackOrder')}
+          aria-label={t('trackOrder')}
         >
-          <ClipboardList size={14} className="shrink-0" />
+          <ClipboardList size={15} className="shrink-0" />
           <span className="hidden sm:inline">{t('trackOrder')}</span>
         </Link>
         <LanguageToggle />
@@ -2241,30 +2217,41 @@ function PublicHeader() {
   );
 }
 
+const CAIRO_ISO_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Africa/Cairo',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+const CAIRO_WEEKDAY_AR = new Intl.DateTimeFormat('ar-EG', { weekday: 'long', timeZone: 'Africa/Cairo' });
+const CAIRO_WEEKDAY_EN = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'Africa/Cairo' });
+const CAIRO_DATE_SHORT_AR = new Intl.DateTimeFormat('ar-EG', { day: 'numeric', month: 'short', timeZone: 'Africa/Cairo' });
+const CAIRO_DATE_SHORT_EN = new Intl.DateTimeFormat('en-US', { day: 'numeric', month: 'short', timeZone: 'Africa/Cairo' });
+const CAIRO_HOUR_FORMATTER = new Intl.DateTimeFormat('en-US', { hour: 'numeric', hour12: false, timeZone: 'Africa/Cairo' });
+
+function getDefaultCairoPickupTime(): string {
+  try {
+    const hour = parseInt(CAIRO_HOUR_FORMATTER.format(new Date()), 10);
+    if (Number.isFinite(hour) && hour >= 10 && hour < 22) {
+      const nextHour = Math.max(11, hour + 1);
+      const match = PICKUP_TIME_SLOTS.find((s) => parseInt(s.time.split(':')[0], 10) >= nextHour);
+      if (match) return match.time;
+    }
+  } catch {}
+  return '11:00';
+}
+
 function getCairoDateInfo(offsetDays = 0, sightingOffset = getStoredSightingOffset()) {
   try {
-    const now = new Date();
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Africa/Cairo',
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-    }).formatToParts(now);
+    const baseIso = CAIRO_ISO_FORMATTER.format(new Date());
+    const [year, month, day] = baseIso.split('-').map(Number);
+    const target = new Date(Date.UTC(year, month - 1, day + offsetDays, 12, 0, 0));
+    const iso = CAIRO_ISO_FORMATTER.format(target);
 
-    const year = parseInt(parts.find((p) => p.type === 'year')?.value || `${now.getFullYear()}`, 10);
-    const month = parseInt(parts.find((p) => p.type === 'month')?.value || `${now.getMonth() + 1}`, 10) - 1;
-    const day = parseInt(parts.find((p) => p.type === 'day')?.value || `${now.getDate()}`, 10);
-
-    const target = new Date(year, month, day + offsetDays);
-    const yyyy = target.getFullYear();
-    const mm = String(target.getMonth() + 1).padStart(2, '0');
-    const dd = String(target.getDate()).padStart(2, '0');
-    const iso = `${yyyy}-${mm}-${dd}`;
-
-    const dayNameAr = new Intl.DateTimeFormat('ar-EG', { weekday: 'long' }).format(target);
-    const dayNameEn = new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(target);
-    const formattedAr = new Intl.DateTimeFormat('ar-EG', { day: 'numeric', month: 'short' }).format(target);
-    const formattedEn = new Intl.DateTimeFormat('en-US', { day: 'numeric', month: 'short' }).format(target);
+    const dayNameAr = CAIRO_WEEKDAY_AR.format(target);
+    const dayNameEn = CAIRO_WEEKDAY_EN.format(target);
+    const formattedAr = CAIRO_DATE_SHORT_AR.format(target);
+    const formattedEn = CAIRO_DATE_SHORT_EN.format(target);
 
     const hijri = getHijriDateInfo(target, sightingOffset);
 
@@ -2282,8 +2269,7 @@ function getCairoDateInfo(offsetDays = 0, sightingOffset = getStoredSightingOffs
       hijriFormattedFullEn: hijri.formattedFullEn,
     };
   } catch {
-    const d = new Date();
-    d.setDate(d.getDate() + offsetDays);
+    const d = new Date(Date.now() + offsetDays * 86_400_000);
     const iso = d.toISOString().slice(0, 10);
     const hijri = getHijriDateInfo(d, sightingOffset);
     return {
@@ -2337,13 +2323,15 @@ const PICKUP_TIME_SLOTS = [
 ] as const;
 
 function HomePage() {
-  const { t, language, setLanguage } = useLanguage();
+  const { t, language, formatMoney } = useLanguage();
+  const qc = useQueryClient();
   const categoriesQuery = useListCategories();
   const createOrder = useCreateOrder();
+  const submittingRef = useRef(false);
   const [cart, setCart] = useState<Record<string, number>>(() => {
     try {
       const saved = localStorage.getItem('eid-sweets-cart');
-      return saved ? JSON.parse(saved) : {};
+      return saved ? sanitizeCart(JSON.parse(saved)) : {};
     } catch {
       return {};
     }
@@ -2360,14 +2348,18 @@ function HomePage() {
     name: '',
     phone: '',
     date: getCairoDateInfo(0).iso,
-    time: '11:00',
+    time: getDefaultCairoPickupTime(),
     notes: '',
     deliveryMethod: 'pickup' as 'pickup' | 'delivery',
     deliveryAddress: '',
   }));
-  const activeCategories = Array.isArray(categoriesQuery.data)
-    ? categoriesQuery.data.filter((category) => category.isActive !== false)
-    : [];
+  const activeCategories = useMemo(
+    () =>
+      Array.isArray(categoriesQuery.data)
+        ? categoriesQuery.data.filter((category) => category.isActive !== false)
+        : [],
+    [categoriesQuery.data],
+  );
 
   const cartLines = useMemo(() => {
     const lines: Array<{
@@ -2379,39 +2371,41 @@ function HomePage() {
       key: string;
     }> = [];
     for (const [key, qty] of Object.entries(cart)) {
-      if (qty <= 0) continue;
+      if (!Number.isFinite(qty) || qty <= 0) continue;
       const [idStr, unit] = key.split(':') as [string, 'kilo' | 'half_kilo' | 'box' | 'piece'];
       const cat = activeCategories.find((c) => c.id === Number(idStr));
       if (!cat) continue;
-      const unitPrice =
-        unit === 'half_kilo'
-          ? (cat.halfKiloPrice && cat.halfKiloPrice > 0 ? cat.halfKiloPrice : Math.round(cat.pricePerUnit / 2))
-          : cat.pricePerUnit;
+      if (unit === 'half_kilo' && cat.unit !== 'kilo') continue;
+      if (unit !== 'half_kilo' && unit !== cat.unit) continue;
+      const unitPrice = unit === 'half_kilo' ? getHalfKiloPrice(cat) : cat.pricePerUnit;
       lines.push({
         category: cat,
         unit,
         quantity: qty,
         unitPrice,
-        lineTotal: qty * unitPrice,
+        lineTotal: Number((qty * unitPrice).toFixed(2)),
         key,
       });
     }
     return lines;
   }, [cart, activeCategories]);
 
-  const total = useMemo(() => cartLines.reduce((sum, line) => sum + line.lineTotal, 0), [cartLines]);
+  const total = useMemo(
+    () => Number(cartLines.reduce((sum, line) => sum + line.lineTotal, 0).toFixed(2)),
+    [cartLines],
+  );
 
   const botProtection = useFormBotProtection(step === 'details');
 
   const orderPayload = {
-    customerName: customer.name,
-    phoneNumber: customer.phone,
+    customerName: customer.name.trim(),
+    phoneNumber: normalizeDigitsToAscii(customer.phone).trim(),
     pickupDate: customer.date,
     pickupTime: customer.time,
     deliveryMethod: customer.deliveryMethod,
     deliveryAddress:
       customer.deliveryMethod === 'delivery' ? customer.deliveryAddress.trim() : null,
-    notes: customer.notes || undefined,
+    notes: customer.notes.trim() || undefined,
     createdBy: 'guest' as const,
     items: cartLines.map((line) => ({
       categoryId: line.category.id,
@@ -2424,21 +2418,21 @@ function HomePage() {
   const add = (id: number, unit: string, amount: number) => {
     const key = `${id}:${unit}`;
     setCart((current) => {
-      const next = Math.max(0, (current[key] || 0) + amount);
-      if (next === 0) {
-        const copy = { ...current };
-        delete copy[key];
-        return copy;
+      const next = Math.max(0, Number(((current[key] || 0) + amount).toFixed(2)));
+      if (next <= 0) {
+        const copyCart = { ...current };
+        delete copyCart[key];
+        return copyCart;
       }
-      return { ...current, [key]: next };
+      return { ...current, [key]: Math.min(1000, next) };
     });
   };
 
   const removeLine = (key: string) => {
     setCart((current) => {
-      const copy = { ...current };
-      delete copy[key];
-      return copy;
+      const copyCart = { ...current };
+      delete copyCart[key];
+      return copyCart;
     });
   };
 
@@ -2452,30 +2446,45 @@ function HomePage() {
       name: '',
       phone: '',
       date: getCairoDateInfo(0).iso,
-      time: '11:00',
+      time: getDefaultCairoPickupTime(),
       notes: '',
       deliveryMethod: 'pickup',
       deliveryAddress: '',
     });
     setCompletedOrder(null);
-    botProtection.refreshProtection();
+    createOrder.reset();
+    botProtection.resetAll();
     setStep('shop');
   };
-  const submit = () =>
+  const submit = () => {
+    if (submittingRef.current || createOrder.isPending) return;
+    submittingRef.current = true;
     createOrder.mutate(
       { data: orderPayload as any },
       {
         onSuccess: (order) => {
+          submittingRef.current = false;
           setCompletedOrder(order);
           setCart({});
-          botProtection.refreshProtection();
+          botProtection.resetAll();
+          void qc.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
           setStep('success');
         },
-        onError: () => {
-          botProtection.refreshProtection();
+        onError: (err) => {
+          submittingRef.current = false;
+          const code =
+            err && typeof err === 'object' && 'data' in err && (err as { data?: { code?: unknown } }).data?.code;
+          const needsNewFormToken =
+            typeof code === 'string' &&
+            (code === 'FORM_TOKEN_MISSING' ||
+              code === 'FORM_TOKEN_INVALID' ||
+              code === 'FORM_TOKEN_EXPIRED' ||
+              code === 'FORM_TOKEN_REPLAYED');
+          botProtection.refreshProtection(needsNewFormToken);
         },
       },
     );
+  };
   return (
     <div className="min-h-[100dvh] bg-background surface-grid w-full overflow-x-hidden">
       <PublicHeader />
@@ -2602,16 +2611,16 @@ function HomePage() {
                               </span>
                             </div>
                             <div className="absolute bottom-3 start-3 end-3 flex items-end justify-between text-white">
-                              <div className="min-w-0 pr-2">
+                              <div className="min-w-0 pe-2">
                                 <h3 className="font-display text-base sm:text-lg font-bold tracking-tight drop-shadow truncate">{category.name}</h3>
                                 <p className="text-xs font-medium text-white/90 drop-shadow">
                                   {isKiloCategory ? (
                                     <>
-                                      {money.format(category.pricePerUnit)} / {t('kiloUnit')} · {money.format(category.halfKiloPrice || Math.round(category.pricePerUnit / 2))} / {t('halfKiloUnit')}
+                                      {formatMoney(category.pricePerUnit)} / {t('kiloUnit')} · {formatMoney(getHalfKiloPrice(category))} / {t('halfKiloUnit')}
                                     </>
                                   ) : (
                                     <>
-                                      {money.format(category.pricePerUnit)} / {getUnitLabel(category.unit, language)}
+                                      {formatMoney(category.pricePerUnit)} / {getUnitLabel(category.unit, language)}
                                     </>
                                   )}
                                 </p>
@@ -2634,7 +2643,7 @@ function HomePage() {
                                       <div>
                                         <div className="flex items-center gap-1.5">
                                           <span className="text-xs font-bold text-foreground">{t('kiloUnit')}</span>
-                                          <span className="text-[11px] font-mono text-muted-foreground">({money.format(category.pricePerUnit)})</span>
+                                          <span className="text-[11px] font-mono text-muted-foreground">({formatMoney(category.pricePerUnit)})</span>
                                         </div>
                                         <span className={`block text-[11px] ${isLowKilo ? 'font-bold text-[hsl(3_58%_48%)]' : 'text-muted-foreground'}`}>
                                           {availKilo > 0 ? `${availKilo} ${t('kiloUnit')} ${t('left')}` : t('soldOutKilo')}
@@ -2644,6 +2653,8 @@ function HomePage() {
                                         {currentKiloQty > 0 ? (
                                           <>
                                             <button
+                                              type="button"
+                                              aria-label={language === 'ar' ? `تقليل ${category.name} كيلو` : `Decrease ${category.name} 1 kg`}
                                               data-testid={`button-decrease-${category.id}-kilo`}
                                               onClick={() => add(category.id, 'kilo', -1)}
                                               className="grid size-7 place-items-center rounded-lg border border-border font-bold hover:bg-muted transition-colors text-sm"
@@ -2656,6 +2667,8 @@ function HomePage() {
                                           </>
                                         ) : null}
                                         <button
+                                          type="button"
+                                          aria-label={language === 'ar' ? `زيادة ${category.name} كيلو` : `Add ${category.name} 1 kg`}
                                           data-testid={`button-add-${category.id}-kilo`}
                                           disabled={availKilo <= 0 || currentKiloQty >= availKilo}
                                           onClick={() => add(category.id, 'kilo', 1)}
@@ -2670,7 +2683,7 @@ function HomePage() {
 
                                 {/* Half Kilo Option */}
                                 {(() => {
-                                  const halfPrice = category.halfKiloPrice && category.halfKiloPrice > 0 ? category.halfKiloPrice : Math.round(category.pricePerUnit / 2);
+                                  const halfPrice = getHalfKiloPrice(category);
                                   const availHalf = category.availableHalfKiloStock !== undefined ? category.availableHalfKiloStock : (category.halfKiloStock ?? 0);
                                   const halfThreshold = category.halfKiloThreshold ?? 5;
                                   const isLowHalf = availHalf <= halfThreshold;
@@ -2680,7 +2693,7 @@ function HomePage() {
                                       <div>
                                         <div className="flex items-center gap-1.5">
                                           <span className="text-xs font-bold text-foreground">{t('halfKiloUnit')}</span>
-                                          <span className="text-[11px] font-mono text-muted-foreground">({money.format(halfPrice)})</span>
+                                          <span className="text-[11px] font-mono text-muted-foreground">({formatMoney(halfPrice)})</span>
                                         </div>
                                         <span className={`block text-[11px] ${isLowHalf ? 'font-bold text-[hsl(3_58%_48%)]' : 'text-muted-foreground'}`}>
                                           {availHalf > 0 ? `${availHalf} ${t('halfKiloUnit')} ${t('left')}` : t('soldOutHalfKilo')}
@@ -2690,6 +2703,8 @@ function HomePage() {
                                         {currentHalfQty > 0 ? (
                                           <>
                                             <button
+                                              type="button"
+                                              aria-label={language === 'ar' ? `تقليل ${category.name} نصف كيلو` : `Decrease ${category.name} 0.5 kg`}
                                               data-testid={`button-decrease-${category.id}-half`}
                                               onClick={() => add(category.id, 'half_kilo', -1)}
                                               className="grid size-7 place-items-center rounded-lg border border-border font-bold hover:bg-muted transition-colors text-sm"
@@ -2702,6 +2717,8 @@ function HomePage() {
                                           </>
                                         ) : null}
                                         <button
+                                          type="button"
+                                          aria-label={language === 'ar' ? `زيادة ${category.name} نصف كيلو` : `Add ${category.name} 0.5 kg`}
                                           data-testid={`button-add-${category.id}-half`}
                                           disabled={availHalf <= 0 || currentHalfQty >= availHalf}
                                           onClick={() => add(category.id, 'half_kilo', 1)}
@@ -2727,6 +2744,8 @@ function HomePage() {
                                       {currentRegQty > 0 ? (
                                         <>
                                           <button
+                                            type="button"
+                                            aria-label={language === 'ar' ? `تقليل ${category.name}` : `Decrease ${category.name}`}
                                             data-testid={`button-decrease-${category.id}`}
                                             onClick={() => add(category.id, category.unit, -1)}
                                             className="grid size-7 sm:size-8 place-items-center rounded-lg border border-border font-bold hover:bg-muted transition-colors text-sm"
@@ -2739,6 +2758,8 @@ function HomePage() {
                                         </>
                                       ) : null}
                                       <button
+                                        type="button"
+                                        aria-label={language === 'ar' ? `إضافة ${category.name}` : `Add ${category.name}`}
                                         data-testid={`button-add-${category.id}`}
                                         disabled={availReg <= 0 || currentRegQty >= availReg}
                                         onClick={() => add(category.id, category.unit, 1)}
@@ -2793,18 +2814,21 @@ function HomePage() {
                               alt=""
                               className="size-7 sm:size-8 rounded-lg object-cover border border-border shrink-0"
                               onError={(e) => {
-                                e.currentTarget.src = getCategoryFallbackImage(line.category.name);
+                                const target = e.currentTarget;
+                                if (target.dataset.fallbackApplied) return;
+                                target.dataset.fallbackApplied = '1';
+                                target.src = getCategoryFallbackImage(line.category.name);
                               }}
                             />
                             <div className="min-w-0">
                               <span className="truncate block font-semibold">{line.category.name}</span>
                               <span className="text-[11px] text-muted-foreground block">
-                                {line.quantity} {getUnitLabel(line.unit, language)} · {money.format(line.unitPrice)}
+                                {line.quantity} {getUnitLabel(line.unit, language)} · {formatMoney(line.unitPrice)}
                               </span>
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
-                            <span className="font-mono-ui text-xs">{money.format(line.lineTotal)}</span>
+                            <span className="font-mono-ui text-xs">{formatMoney(line.lineTotal)}</span>
                             <button
                               type="button"
                               data-testid={`button-remove-cart-line-${line.key}`}
@@ -2822,14 +2846,15 @@ function HomePage() {
                     <div className="my-4 sm:my-5 border-t border-dashed border-border" />
                     <div className="flex items-center justify-between">
                       <span className="text-sm font-semibold">{t('estimatedTotal')}</span>
-                      <span data-testid="text-cart-total" className="font-display text-xl sm:text-2xl">{money.format(total)}</span>
+                      <span data-testid="text-cart-total" className="font-display text-xl sm:text-2xl">{formatMoney(total)}</span>
                     </div>
                     <button
+                      type="button"
                       data-testid="button-checkout"
                       onClick={() => setStep('details')}
                       className="mt-4 sm:mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-[hsl(9_54%_55%)] px-4 py-3 text-sm font-bold text-white transition-transform hover:scale-[1.01]"
                     >
-                      {t('pickupDetails')} <ArrowRight size={16} className="rtl:rotate-180" />
+                      {t('deliveryDetailsBtn')} <ArrowRight size={16} className="rtl:rotate-180" />
                     </button>
                   </>
                 )}
@@ -2841,7 +2866,7 @@ function HomePage() {
                 <div className="flex items-center justify-between gap-2 rounded-2xl bg-[hsl(164_31%_18%)] p-3 text-[hsl(39_45%_94%)] shadow-2xl border border-[hsl(38_74%_63%/0.3)]">
                   <div className="min-w-0">
                     <p className="text-[10px] font-bold uppercase tracking-wider text-[hsl(38_74%_63%)]">{cartLines.length} {t('selections')}</p>
-                    <p className="font-display text-base sm:text-lg font-bold text-white truncate">{money.format(total)}</p>
+                    <p className="font-display text-base sm:text-lg font-bold text-white truncate">{formatMoney(total)}</p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <button
@@ -2855,11 +2880,12 @@ function HomePage() {
                       <span>{language === 'ar' ? 'إفراغ' : 'Clear'}</span>
                     </button>
                     <button
+                      type="button"
                       data-testid="button-mobile-checkout"
                       onClick={() => setStep('details')}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-[hsl(9_54%_55%)] px-3.5 py-2 text-xs font-bold text-white hover:bg-[hsl(9_54%_48%)] transition-colors shrink-0 shadow-md"
                     >
-                      <span>{t('pickupDetails')}</span>
+                      <span>{t('deliveryDetailsBtn')}</span>
                       <ArrowRight size={14} className="rtl:rotate-180" />
                     </button>
                   </div>
@@ -2873,7 +2899,11 @@ function HomePage() {
                   <ClipboardList size={13} /> {t('trackOrder')}
                 </Link>
               </div>
-              <p className="text-[11px]">© {new Date().getFullYear()} حلويات فتوح — لخدمتكم طوال أيام العيد</p>
+              <p className="text-[11px]">
+                {language === 'ar'
+                  ? `© ${new Date().getFullYear()} حلويات فتوح — لخدمتكم طوال أيام العيد`
+                  : `© ${new Date().getFullYear()} Fatouh Sweets — Fresh Eid Sweets`}
+              </p>
             </footer>
           </>
         )}
@@ -2883,24 +2913,28 @@ function HomePage() {
             setCustomer={setCustomer}
             total={total}
             cartLines={cartLines}
-            cart={cart}
-            onBack={() => setStep('shop')}
+            onBack={() => {
+              createOrder.reset();
+              setStep('shop');
+            }}
             onRemoveLine={(key) => {
               removeLine(key);
               if (cartLines.length <= 1) {
+                createOrder.reset();
                 setStep('shop');
               }
             }}
             onClearCart={() => {
               clearCart();
+              createOrder.reset();
               setStep('shop');
             }}
             onSubmit={submit}
             isPending={createOrder.isPending}
             error={createOrder.isError}
             errorMessage={
-              createOrder.error && typeof createOrder.error === 'object' && 'message' in createOrder.error
-                ? String((createOrder.error as { message?: string }).message || '')
+              createOrder.isError
+                ? extractCleanApiError(createOrder.error, t('saveError'))
                 : undefined
             }
             honeypot={botProtection.honeypot}
@@ -2922,7 +2956,6 @@ function OrderDetails({
   setCustomer,
   total,
   cartLines,
-  cart,
   onBack,
   onRemoveLine,
   onClearCart,
@@ -2946,15 +2979,17 @@ function OrderDetails({
     deliveryMethod: 'pickup' | 'delivery';
     deliveryAddress: string;
   };
-  setCustomer: (value: {
-    name: string;
-    phone: string;
-    date: string;
-    time: string;
-    notes: string;
-    deliveryMethod: 'pickup' | 'delivery';
-    deliveryAddress: string;
-  }) => void;
+  setCustomer: React.Dispatch<
+    React.SetStateAction<{
+      name: string;
+      phone: string;
+      date: string;
+      time: string;
+      notes: string;
+      deliveryMethod: 'pickup' | 'delivery';
+      deliveryAddress: string;
+    }>
+  >;
   total: number;
   cartLines: Array<{
     category: Category;
@@ -2964,7 +2999,6 @@ function OrderDetails({
     lineTotal: number;
     key: string;
   }>;
-  cart: Record<string, number>;
   onBack: () => void;
   onRemoveLine: (key: string) => void;
   onClearCart: () => void;
@@ -2979,9 +3013,10 @@ function OrderDetails({
   turnstileResetSignal: number;
   onTurnstileVerify: (token: string) => void;
 }) {
-  const { t, language, setLanguage } = useLanguage();
+  const { t, language, formatMoney } = useLanguage();
   const [sightingOffset] = useHijriOffset();
-  const update = (key: keyof typeof customer, value: string) => setCustomer({ ...customer, [key]: value });
+  const update = (key: keyof typeof customer, value: string) =>
+    setCustomer((prev) => ({ ...prev, [key]: value }));
 
   const todayInfo = useMemo(() => getCairoDateInfo(0, sightingOffset), [sightingOffset]);
   const tomorrowInfo = useMemo(() => getCairoDateInfo(1, sightingOffset), [sightingOffset]);
@@ -3020,18 +3055,13 @@ function OrderDetails({
     }
   };
 
-  const selectedDateInfo = weekDays.find((d) => d.iso === customer.date) || {
-    iso: customer.date,
-    dayNameAr: '',
-    dayNameEn: '',
-    formattedAr: customer.date,
-    formattedEn: customer.date,
-  };
-
   const isDelivery = customer.deliveryMethod === 'delivery';
+  const normalizedPhoneDigits = normalizeDigitsToAscii(customer.phone).replace(/\D/g, '');
   const valid =
+    cartLines.length > 0 &&
+    cartLines.length <= 50 &&
     customer.name.trim().length >= 2 &&
-    customer.phone.trim().length >= 7 &&
+    normalizedPhoneDigits.length >= 10 &&
     Boolean(customer.date) &&
     Boolean(customer.time) &&
     (!isDelivery || customer.deliveryAddress.trim().length >= 5);
@@ -3039,6 +3069,7 @@ function OrderDetails({
   return (
     <section className="mx-auto max-w-4xl py-6 sm:py-10 md:py-16">
       <button
+        type="button"
         data-testid="button-back-shop"
         onClick={onBack}
         className="mb-6 sm:mb-8 inline-flex items-center gap-2 text-sm font-bold text-muted-foreground hover:text-foreground transition-colors"
@@ -3046,7 +3077,16 @@ function OrderDetails({
         <ArrowRight size={15} className="ltr:rotate-180 rtl:rotate-0" /> {t('backToSweets')}
       </button>
 
-      <div className="grid gap-8 lg:grid-cols-[1fr_320px]">
+      <form
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (valid && !isPending && turnstileReady) {
+            onSubmit();
+          }
+        }}
+        className="grid gap-8 lg:grid-cols-[1fr_320px]"
+      >
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-[hsl(9_54%_63%)]">
             {t('almostThere')}
@@ -3073,6 +3113,7 @@ function OrderDetails({
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <button
                   type="button"
+                  aria-pressed={!isDelivery}
                   data-testid="button-fulfillment-pickup"
                   onClick={() => update('deliveryMethod', 'pickup')}
                   className={`flex items-start gap-3 rounded-xl border p-3.5 text-start transition-all ${
@@ -3107,6 +3148,7 @@ function OrderDetails({
 
                 <button
                   type="button"
+                  aria-pressed={isDelivery}
                   data-testid="button-fulfillment-delivery"
                   onClick={() => update('deliveryMethod', 'delivery')}
                   className={`flex items-start gap-3 rounded-xl border p-3.5 text-start transition-all ${
@@ -3142,15 +3184,17 @@ function OrderDetails({
 
               {isDelivery && (
                 <div className="pt-2 border-t border-border/60 animate-in fade-in slide-in-from-top-1 duration-200">
-                  <label className="block text-sm font-bold">
+                  <label htmlFor="input-delivery-address" className="block text-sm font-bold">
                     <span className="flex items-center gap-1.5">
                       <MapPin size={15} className="text-[hsl(9_54%_63%)] shrink-0" />
                       <span>{t('deliveryAddressLabel')} *</span>
                     </span>
                     <textarea
+                      id="input-delivery-address"
                       data-testid="input-delivery-address"
                       rows={3}
                       maxLength={300}
+                      autoComplete="street-address"
                       required
                       value={customer.deliveryAddress}
                       onChange={(e) => update('deliveryAddress', e.target.value)}
@@ -3165,10 +3209,15 @@ function OrderDetails({
               )}
             </div>
 
-            <label className="block text-sm font-bold">
+            <label htmlFor="input-customer-name" className="block text-sm font-bold">
               {t('yourName')}
               <input
+                id="input-customer-name"
                 data-testid="input-customer-name"
+                type="text"
+                autoComplete="name"
+                maxLength={160}
+                required
                 value={customer.name}
                 onChange={(e) => update('name', e.target.value)}
                 placeholder={t('namePlaceholder')}
@@ -3176,12 +3225,18 @@ function OrderDetails({
               />
             </label>
 
-            <label className="block text-sm font-bold">
+            <label htmlFor="input-customer-phone" className="block text-sm font-bold">
               {t('mobileNumber')}
               <input
+                id="input-customer-phone"
                 data-testid="input-customer-phone"
+                type="tel"
+                inputMode="tel"
+                autoComplete="tel"
+                maxLength={32}
+                required
                 value={customer.phone}
-                onChange={(e) => update('phone', e.target.value)}
+                onChange={(e) => update('phone', normalizeDigitsToAscii(e.target.value))}
                 placeholder={t('phonePlaceholder')}
                 className="mt-2 w-full rounded-xl border border-input bg-card px-4 py-3 font-normal outline-none focus:border-primary focus:ring-2 focus:ring-ring/30"
               />
@@ -3190,12 +3245,12 @@ function OrderDetails({
             {/* Pickup / Delivery Date Categories */}
             <div className="space-y-3.5 rounded-2xl border border-border/80 bg-card/60 p-4 sm:p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="text-sm font-bold flex items-center gap-2">
+                <label htmlFor="input-pickup-date" className="text-sm font-bold flex items-center gap-2">
                   <CalendarDays size={17} className="text-[hsl(9_54%_63%)]" />
                   <span>{isDelivery ? t('deliveryDate') : t('pickupDate')}</span>
                 </label>
                 {customer.date && (
-                  <span className="rounded-full bg-[hsl(38_74%_63%/0.15)] px-3 py-1 text-xs font-semibold text-[hsl(34_65%_35%)] dark:text-[hsl(38_74%_63%)] flex items-center gap-1.5">
+                  <span className="rounded-full bg-[hsl(38_74%_63%/0.15)] px-3 py-1 text-xs font-semibold text-[hsl(34_65%_34%)] dark:text-[hsl(38_74%_63%)] flex items-center gap-1.5">
                     <span>🌙</span>
                     <span>{formatDualDate(customer.date, language, sightingOffset)}</span>
                   </span>
@@ -3206,6 +3261,7 @@ function OrderDetails({
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <button
                   type="button"
+                  aria-pressed={dateCategory === 'today' && customer.date === todayInfo.iso}
                   data-testid="button-date-today"
                   onClick={() => selectDatePreset('today')}
                   className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border p-2.5 sm:p-3 text-xs font-bold transition-all ${
@@ -3218,13 +3274,20 @@ function OrderDetails({
                   <span className="text-[10px] font-medium opacity-80">
                     {language === 'ar' ? todayInfo.formattedAr : todayInfo.formattedEn}
                   </span>
-                  <span className="text-[10px] font-semibold text-[hsl(38_74%_55%)]">
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      dateCategory === 'today' && customer.date === todayInfo.iso
+                        ? 'text-[hsl(38_74%_63%)]'
+                        : 'text-[hsl(34_65%_34%)] dark:text-[hsl(38_74%_63%)]'
+                    }`}
+                  >
                     🌙 {language === 'ar' ? todayInfo.hijriFormattedAr : todayInfo.hijriFormattedEn}
                   </span>
                 </button>
 
                 <button
                   type="button"
+                  aria-pressed={dateCategory === 'tomorrow' && customer.date === tomorrowInfo.iso}
                   data-testid="button-date-tomorrow"
                   onClick={() => selectDatePreset('tomorrow')}
                   className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border p-2.5 sm:p-3 text-xs font-bold transition-all ${
@@ -3237,13 +3300,20 @@ function OrderDetails({
                   <span className="text-[10px] font-medium opacity-80">
                     {language === 'ar' ? tomorrowInfo.formattedAr : tomorrowInfo.formattedEn}
                   </span>
-                  <span className="text-[10px] font-semibold text-[hsl(38_74%_55%)]">
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      dateCategory === 'tomorrow' && customer.date === tomorrowInfo.iso
+                        ? 'text-[hsl(38_74%_63%)]'
+                        : 'text-[hsl(34_65%_34%)] dark:text-[hsl(38_74%_63%)]'
+                    }`}
+                  >
                     🌙 {language === 'ar' ? tomorrowInfo.hijriFormattedAr : tomorrowInfo.hijriFormattedEn}
                   </span>
                 </button>
 
                 <button
                   type="button"
+                  aria-pressed={dateCategory === 'thisWeek'}
                   data-testid="button-date-this-week"
                   onClick={() => selectDatePreset('thisWeek')}
                   className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border p-2.5 sm:p-3 text-xs font-bold transition-all ${
@@ -3260,6 +3330,7 @@ function OrderDetails({
 
                 <button
                   type="button"
+                  aria-pressed={dateCategory === 'custom'}
                   data-testid="button-date-custom"
                   onClick={() => selectDatePreset('custom')}
                   className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border p-2.5 sm:p-3 text-xs font-bold transition-all ${
@@ -3297,6 +3368,7 @@ function OrderDetails({
                         <button
                           key={milestone.id}
                           type="button"
+                          aria-pressed={isSelected}
                           data-testid={`button-eid-${milestone.id}`}
                           onClick={() => selectDatePreset('eid', milestone.isoDate)}
                           className={`relative flex flex-col items-center justify-center gap-1 rounded-xl border p-2.5 sm:p-3 text-center transition-all ${
@@ -3312,7 +3384,7 @@ function OrderDetails({
                             className={`text-[10px] font-semibold ${
                               isSelected
                                 ? 'text-[hsl(38_74%_63%)]'
-                                : 'text-[hsl(34_65%_45%)] dark:text-[hsl(38_74%_63%)]'
+                                : 'text-[hsl(34_65%_34%)] dark:text-[hsl(38_74%_63%)]'
                             }`}
                           >
                             {language === 'ar' ? milestone.subtitleAr : milestone.subtitleEn}
@@ -3323,7 +3395,7 @@ function OrderDetails({
                               : `${milestone.dayNameEn}, ${milestone.gregorianFormattedEn}`}
                           </span>
                           {isSelected && (
-                            <span className="absolute -top-1.5 -right-1.5 grid size-5 place-items-center rounded-full bg-[hsl(38_74%_63%)] text-[hsl(164_31%_18%)] shadow-xs">
+                            <span className="absolute -top-1.5 -end-1.5 grid size-5 place-items-center rounded-full bg-[hsl(38_74%_63%)] text-[hsl(164_31%_18%)] shadow-xs">
                               <Check size={11} strokeWidth={3} />
                             </span>
                           )}
@@ -3338,7 +3410,7 @@ function OrderDetails({
               {dateCategory === 'thisWeek' && (
                 <div className="rounded-xl border border-border/80 bg-muted/40 p-3 animate-in fade-in duration-200">
                   <p className="mb-2.5 text-[11px] font-bold text-muted-foreground">
-                    {language === 'ar' ? 'اختر اليوم المناسب للاستلام:' : 'Select pickup day:'}
+                    {isDelivery ? t('selectDeliveryDay') : t('selectPickupDay')}
                   </p>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-7">
                     {weekDays.map((day) => {
@@ -3347,6 +3419,7 @@ function OrderDetails({
                         <button
                           key={day.iso}
                           type="button"
+                          aria-pressed={isSelected}
                           onClick={() => update('date', day.iso)}
                           className={`flex flex-col items-center justify-center rounded-lg p-2 text-center transition-all ${
                             isSelected
@@ -3360,7 +3433,11 @@ function OrderDetails({
                           <span className="text-[10px] opacity-80 mt-0.5">
                             {language === 'ar' ? day.formattedAr : day.formattedEn}
                           </span>
-                          <span className="text-[9px] font-semibold text-[hsl(38_74%_55%)] mt-0.5">
+                          <span
+                            className={`text-[9px] font-semibold mt-0.5 ${
+                              isSelected ? 'text-[hsl(38_74%_63%)]' : 'text-[hsl(34_65%_34%)] dark:text-[hsl(38_74%_63%)]'
+                            }`}
+                          >
                             🌙 {language === 'ar' ? day.hijriFormattedAr : day.hijriFormattedEn}
                           </span>
                         </button>
@@ -3370,29 +3447,32 @@ function OrderDetails({
                 </div>
               )}
 
-              {/* Calendar Date Input */}
-              <div className={dateCategory === 'custom' ? 'block animate-in fade-in duration-200' : 'sr-only'}>
-                <input
-                  data-testid="input-pickup-date"
-                  type="date"
-                  value={customer.date}
-                  onChange={(e) => update('date', e.target.value)}
-                  min={todayInfo.iso}
-                  className="w-full rounded-xl border border-input bg-background px-4 py-3 font-normal outline-none focus:border-primary focus:ring-2 focus:ring-ring/30"
-                />
-                {customer.date && (
-                  <p className="mt-2 text-xs text-muted-foreground flex items-center gap-1.5 font-medium">
-                    <span>🌙</span>
-                    <span>{formatDualDate(customer.date, language, sightingOffset)}</span>
-                  </p>
-                )}
-              </div>
+              {/* Calendar Date Input (hidden from tab order when not custom) */}
+              {dateCategory === 'custom' && (
+                <div className="block animate-in fade-in duration-200">
+                  <input
+                    id="input-pickup-date"
+                    data-testid="input-pickup-date"
+                    type="date"
+                    value={customer.date}
+                    onChange={(e) => update('date', e.target.value)}
+                    min={todayInfo.iso}
+                    className="w-full rounded-xl border border-input bg-background px-4 py-3 font-normal outline-none focus:border-primary focus:ring-2 focus:ring-ring/30"
+                  />
+                  {customer.date && (
+                    <p className="mt-2 text-xs text-muted-foreground flex items-center gap-1.5 font-medium">
+                      <span>🌙</span>
+                      <span>{formatDualDate(customer.date, language, sightingOffset)}</span>
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
-            {/* Pickup Time Slots */}
+            {/* Pickup / Delivery Time Slots */}
             <div className="space-y-3 rounded-2xl border border-border/80 bg-card/60 p-4 sm:p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="text-sm font-bold flex items-center gap-2">
+                <label htmlFor="select-pickup-time" className="text-sm font-bold flex items-center gap-2">
                   <Clock3 size={17} className="text-[hsl(9_54%_63%)]" />
                   <span>{isDelivery ? t('deliveryTimeSlot') : t('pickupTimeSlot')}</span>
                 </label>
@@ -3407,6 +3487,7 @@ function OrderDetails({
               <div className="flex flex-wrap gap-1.5 text-xs font-semibold">
                 <button
                   type="button"
+                  aria-pressed={timePeriod === 'all'}
                   onClick={() => setTimePeriod('all')}
                   className={`rounded-lg px-2.5 py-1 text-xs transition-colors ${
                     timePeriod === 'all'
@@ -3418,6 +3499,7 @@ function OrderDetails({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={timePeriod === 'morning'}
                   onClick={() => setTimePeriod('morning')}
                   className={`rounded-lg px-2.5 py-1 text-xs transition-colors ${
                     timePeriod === 'morning'
@@ -3429,6 +3511,7 @@ function OrderDetails({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={timePeriod === 'afternoon'}
                   onClick={() => setTimePeriod('afternoon')}
                   className={`rounded-lg px-2.5 py-1 text-xs transition-colors ${
                     timePeriod === 'afternoon'
@@ -3440,6 +3523,7 @@ function OrderDetails({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={timePeriod === 'evening'}
                   onClick={() => setTimePeriod('evening')}
                   className={`rounded-lg px-2.5 py-1 text-xs transition-colors ${
                     timePeriod === 'evening'
@@ -3459,6 +3543,7 @@ function OrderDetails({
                     <button
                       key={slot.time}
                       type="button"
+                      aria-pressed={isSelected}
                       data-testid={`slot-${slot.time}`}
                       onClick={() => update('time', slot.time)}
                       className={`flex items-center justify-center gap-1 rounded-xl border p-2.5 text-xs font-bold transition-all ${
@@ -3476,10 +3561,11 @@ function OrderDetails({
 
               {/* Exact time select dropdown */}
               <div className="flex items-center gap-2 pt-2 border-t border-border/60">
-                <label className="text-xs text-muted-foreground shrink-0">
+                <label htmlFor="select-pickup-time" className="text-xs text-muted-foreground shrink-0">
                   {t('customTimeOption')}:
                 </label>
                 <select
+                  id="select-pickup-time"
                   data-testid="select-pickup-time"
                   value={customer.time}
                   onChange={(e) => update('time', e.target.value)}
@@ -3513,10 +3599,12 @@ function OrderDetails({
             )}
 
             {/* Notes */}
-            <label className="block text-sm font-bold">
+            <label htmlFor="input-order-notes" className="block text-sm font-bold">
               {t('kitchenNote')} <span className="font-normal text-muted-foreground">{t('optional')}</span>
               <textarea
+                id="input-order-notes"
                 data-testid="input-order-notes"
+                maxLength={500}
                 value={customer.notes}
                 onChange={(e) => update('notes', e.target.value)}
                 placeholder={t('notePlaceholder')}
@@ -3524,6 +3612,15 @@ function OrderDetails({
                 className="mt-2 w-full resize-none rounded-xl border border-input bg-card px-4 py-3 font-normal outline-none focus:border-primary focus:ring-2 focus:ring-ring/30"
               />
             </label>
+
+            {error && (
+              <div
+                role="alert"
+                className="lg:hidden rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs font-semibold text-destructive"
+              >
+                {errorMessage || t('saveError')}
+              </div>
+            )}
           </div>
         </div>
 
@@ -3561,7 +3658,7 @@ function OrderDetails({
           </div>
 
           {/* Itemized List */}
-          <div className="max-h-64 overflow-y-auto space-y-3 pr-1 divide-y divide-[hsl(39_45%_94%/0.1)]">
+          <div className="max-h-64 overflow-y-auto space-y-3 pe-1 divide-y divide-[hsl(39_45%_94%/0.1)]">
             {cartLines.map((line) => (
               <div key={line.key} className="pt-2.5 first:pt-0 flex items-center justify-between gap-3 text-xs">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -3570,25 +3667,29 @@ function OrderDetails({
                     alt=""
                     className="size-10 rounded-lg object-cover border border-[hsl(39_45%_94%/0.2)] shrink-0"
                     onError={(e) => {
-                      e.currentTarget.src = getCategoryFallbackImage(line.category.name);
+                      const target = e.currentTarget;
+                      if (target.dataset.fallbackApplied) return;
+                      target.dataset.fallbackApplied = '1';
+                      target.src = getCategoryFallbackImage(line.category.name);
                     }}
                   />
                   <div className="min-w-0">
                     <p className="font-semibold text-white truncate text-xs sm:text-sm">{line.category.name}</p>
                     <p className="text-[11px] text-[hsl(39_18%_69%)]">
-                      {line.quantity} {getUnitLabel(line.unit, language)} × {money.format(line.unitPrice)}
+                      {line.quantity} {getUnitLabel(line.unit, language)} × {formatMoney(line.unitPrice)}
                     </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span className="font-mono-ui font-bold text-[hsl(38_74%_63%)] text-sm">
-                    {money.format(line.lineTotal)}
+                    {formatMoney(line.lineTotal)}
                   </span>
                   <button
                     type="button"
                     data-testid={`button-remove-details-line-${line.key}`}
                     onClick={() => onRemoveLine(line.key)}
                     title={language === 'ar' ? 'إزالة من السلة' : 'Remove item'}
+                    aria-label={language === 'ar' ? `إزالة ${line.category.name}` : `Remove ${line.category.name}`}
                     className="grid size-6 place-items-center rounded-md text-white/60 hover:bg-red-500/30 hover:text-white transition-colors"
                   >
                     <X size={13} />
@@ -3604,7 +3705,7 @@ function OrderDetails({
           <div className="flex items-baseline justify-between">
             <span className="text-xs uppercase tracking-wider text-[hsl(39_18%_69%)] font-bold">{t('grandTotal')}</span>
             <span data-testid="text-aside-grand-total" className="font-display text-3xl font-bold text-[hsl(38_74%_63%)]">
-              {money.format(total)}
+              {formatMoney(total)}
             </span>
           </div>
 
@@ -3616,15 +3717,16 @@ function OrderDetails({
           <TurnstileWidget
             siteKey={turnstileSiteKey}
             language={language}
+            action="order"
             resetSignal={turnstileResetSignal}
             onVerify={onTurnstileVerify}
             className="mt-3"
           />
 
           <button
+            type="submit"
             data-testid="button-place-order"
             disabled={!valid || isPending || !turnstileReady}
-            onClick={onSubmit}
             className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-[hsl(38_74%_63%)] px-4 py-3 text-sm font-bold text-[hsl(164_31%_18%)] transition-transform hover:scale-[1.01] disabled:opacity-45 shadow-lg"
           >
             {isPending ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
@@ -3634,50 +3736,68 @@ function OrderDetails({
               ? t('placeDeliveryRequest')
               : t('placeRequest')}
           </button>
-          {error && <p className="mt-3 text-xs text-[hsl(9_54%_63%)]">{errorMessage || t('saveError')}</p>}
+          {error && (
+            <p role="alert" className="mt-3 text-xs font-semibold text-[hsl(9_82%_76%)]">
+              {errorMessage || t('saveError')}
+            </p>
+          )}
         </aside>
 
-      {/* Mobile Floating Sticky Checkout Dock */}
-      <div className="fixed bottom-4 inset-x-3.5 z-40 lg:hidden animate-in fade-in slide-in-from-bottom-3">
-        <div className="flex items-center justify-between gap-3 rounded-2xl bg-[hsl(164_31%_18%)] p-3 px-4 text-white shadow-2xl border border-[hsl(38_74%_63%/0.3)] backdrop-blur-md">
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-[hsl(38_74%_63%)]">{t('grandTotal')}</p>
-            <p className="font-display text-xl font-bold text-white">{money.format(total)}</p>
+        {/* Mobile Floating Sticky Checkout Dock */}
+        <div className="fixed bottom-4 inset-x-3.5 z-40 lg:hidden animate-in fade-in slide-in-from-bottom-3">
+          <div className="flex items-center justify-between gap-3 rounded-2xl bg-[hsl(164_31%_18%)] p-3 px-4 text-white shadow-2xl border border-[hsl(38_74%_63%/0.3)] backdrop-blur-md">
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[hsl(38_74%_63%)]">{t('grandTotal')}</p>
+              <p className="font-display text-xl font-bold text-white">{formatMoney(total)}</p>
+            </div>
+            <button
+              type="button"
+              data-testid="button-place-order-mobile"
+              disabled={!valid || isPending || !turnstileReady}
+              onClick={onSubmit}
+              className="inline-flex items-center gap-2 rounded-xl bg-[hsl(38_74%_63%)] px-5 py-2.5 text-xs font-bold text-[hsl(164_31%_18%)] hover:brightness-95 disabled:opacity-45 shadow-md active:scale-95 transition-all"
+            >
+              {isPending ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
+              <span>
+                {isPending
+                  ? t('sendingRequest')
+                  : isDelivery
+                  ? t('placeDeliveryRequest')
+                  : t('placeRequest')}
+              </span>
+            </button>
           </div>
-          <button
-            type="button"
-            data-testid="button-place-order-mobile"
-            disabled={!valid || isPending || !turnstileReady}
-            onClick={onSubmit}
-            className="inline-flex items-center gap-2 rounded-xl bg-[hsl(38_74%_63%)] px-5 py-2.5 text-xs font-bold text-[hsl(164_31%_18%)] hover:brightness-95 disabled:opacity-45 shadow-md active:scale-95 transition-all"
-          >
-            {isPending ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
-            <span>
-              {isPending
-                ? t('sendingRequest')
-                : isDelivery
-                ? t('placeDeliveryRequest')
-                : t('placeRequest')}
-            </span>
-          </button>
         </div>
-      </div>
-      </div>
+      </form>
     </section>
   );
 }
 
 function OnScreenReceipt({ order }: { order: Order }) {
-  const { t, language, setLanguage } = useLanguage();
+  const { t, language, formatMoney } = useLanguage();
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const formattedDate = order.createdAt ? String(order.createdAt).slice(0, 10) : '';
+  const isDelivery = order.deliveryMethod === 'delivery';
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const copyOrderNumber = () => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(order.orderNumber).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      });
+      navigator.clipboard
+        .writeText(order.orderNumber)
+        .then(() => {
+          setCopied(true);
+          if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+          copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
+        })
+        .catch(() => {});
     }
   };
 
@@ -3696,7 +3816,7 @@ function OnScreenReceipt({ order }: { order: Order }) {
             </span>
           </div>
           <h2 className="mt-1 font-display text-2xl sm:text-3xl font-bold text-foreground">
-            حلويات فتوح
+            {language === 'ar' ? 'حلويات فتوح' : 'Fatouh Sweets'}
           </h2>
           <p className="mt-0.5 text-xs text-muted-foreground">{t('receiptSubtitle')}</p>
         </div>
@@ -3707,6 +3827,7 @@ function OnScreenReceipt({ order }: { order: Order }) {
             <button
               type="button"
               onClick={copyOrderNumber}
+              aria-label={language === 'ar' ? 'نسخ رقم الطلب' : 'Copy order number'}
               className="ms-1 text-muted-foreground hover:text-foreground transition-colors"
               title={language === 'ar' ? 'نسخ رقم الطلب' : 'Copy order number'}
             >
@@ -3725,13 +3846,13 @@ function OnScreenReceipt({ order }: { order: Order }) {
           </p>
           <span
             className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-              order.deliveryMethod === 'delivery'
+              isDelivery
                 ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                 : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
             }`}
           >
-            {order.deliveryMethod === 'delivery' ? <Truck size={12} /> : <Store size={12} />}
-            <span>{order.deliveryMethod === 'delivery' ? t('homeDelivery') : t('storePickup')}</span>
+            {isDelivery ? <Truck size={12} /> : <Store size={12} />}
+            <span>{isDelivery ? t('homeDelivery') : t('storePickup')}</span>
           </span>
         </div>
         <div className="grid gap-3 sm:grid-cols-2 text-xs">
@@ -3749,14 +3870,14 @@ function OnScreenReceipt({ order }: { order: Order }) {
             <Clock3 size={15} className="text-[hsl(9_54%_63%)] shrink-0" />
             <div className="text-xs">
               <span className="text-muted-foreground">
-                {order.deliveryMethod === 'delivery' ? t('deliveryDate') : t('pickupDate')}:{' '}
+                {isDelivery ? t('deliveryDate') : t('pickupDate')}:{' '}
               </span>
               <strong className="text-foreground font-semibold">
                 {formatDualDate(order.pickupDate, language)} — {formatPickupTimeSlot(order.pickupTime, language)}
               </strong>
             </div>
           </div>
-          {order.deliveryMethod === 'delivery' && order.deliveryAddress && (
+          {isDelivery && order.deliveryAddress && (
             <div
               data-testid="receipt-card-delivery-address"
               className="sm:col-span-2 flex items-start gap-2 rounded-xl border border-sky-500/25 bg-sky-500/8 p-2.5 text-xs"
@@ -3804,7 +3925,7 @@ function OnScreenReceipt({ order }: { order: Order }) {
                     {item.quantity} {getUnitLabel(item.unit, language)}
                   </td>
                   <td className="py-3 px-3 text-end font-mono font-bold text-foreground" dir="ltr">
-                    {money.format(item.subtotal)}
+                    {formatMoney(item.subtotal)}
                   </td>
                 </tr>
               ))}
@@ -3817,19 +3938,27 @@ function OnScreenReceipt({ order }: { order: Order }) {
       <div className="mt-6 space-y-2 border-t border-border pt-4">
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span>{t('paymentMethod')}:</span>
-          <strong className="text-foreground">{t('cashAtPickup')}</strong>
+          <strong className="text-foreground">{isDelivery ? t('cashOnDelivery') : t('cashAtPickup')}</strong>
         </div>
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span>{t('paymentStatus')}:</span>
-          <strong className="text-foreground">{t('unpaidPickupNotice')}</strong>
+          <strong className="text-foreground">{isDelivery ? t('unpaidDeliveryNotice') : t('unpaidPickupNotice')}</strong>
         </div>
         <div className="my-2 border-t border-dashed border-border" />
         <div className="flex items-baseline justify-between pt-1">
           <span className="text-sm font-bold text-foreground">{t('grandTotal')}:</span>
           <span className="font-display text-2xl sm:text-3xl font-bold text-primary" dir="ltr">
-            {money.format(order.totalPrice)}
+            {formatMoney(order.totalPrice)}
           </span>
         </div>
+        {isDelivery && (
+          <p
+            data-testid="receipt-delivery-fee-notice"
+            className="mt-2 rounded-xl bg-sky-500/8 px-3 py-2 text-[11px] font-medium text-sky-800 dark:text-sky-200 border border-sky-500/20"
+          >
+            {t('deliveryFeeNotice')}
+          </p>
+        )}
       </div>
 
       {/* Footer Reminder */}
@@ -3837,7 +3966,7 @@ function OnScreenReceipt({ order }: { order: Order }) {
         <ShieldCheck size={18} className="text-[hsl(34_65%_35%)] dark:text-[hsl(38_74%_63%)] shrink-0 mt-0.5" />
         <div>
           <p className="font-bold text-[hsl(34_65%_35%)] dark:text-[hsl(38_74%_63%)]">
-            {t('keepOrderNumber')}
+            {isDelivery ? t('keepOrderNumberDelivery') : t('keepOrderNumber')}
           </p>
           <p className="mt-0.5 text-muted-foreground text-[11px]">
             {language === 'ar'
@@ -3852,6 +3981,7 @@ function OnScreenReceipt({ order }: { order: Order }) {
 
 function OrderSuccess({ order, onReset }: { order: Order; onReset: () => void }) {
   const { t } = useLanguage();
+  const isDelivery = order.deliveryMethod === 'delivery';
   return (
     <section className="mx-auto max-w-2xl py-12 sm:py-16 text-center">
       <div className="mx-auto grid size-16 place-items-center rounded-[22px] bg-[hsl(153_28%_48%/0.16)] text-[hsl(153_38%_30%)] shadow-sm">
@@ -3861,7 +3991,9 @@ function OrderSuccess({ order, onReset }: { order: Order; onReset: () => void })
         {t('requestReceived')}
       </p>
       <h1 className="mt-3 font-display text-4xl sm:text-5xl">{t('sweetsOnList')}</h1>
-      <p className="mx-auto mt-4 max-w-md leading-7 text-muted-foreground">{t('requestSent')}</p>
+      <p className="mx-auto mt-4 max-w-md leading-7 text-muted-foreground">
+        {isDelivery ? t('requestSentDelivery') : t('requestSent')}
+      </p>
 
       {/* On-Screen Full Receipt Breakdown */}
       <OnScreenReceipt order={order} />
@@ -3873,10 +4005,10 @@ function OrderSuccess({ order, onReset }: { order: Order; onReset: () => void })
           onClick={() => window.print()}
           className="inline-flex items-center gap-2 rounded-xl bg-[hsl(9_54%_55%)] px-5 py-3 text-sm font-bold text-white shadow-md hover:bg-[hsl(9_54%_48%)] transition-colors"
         >
-          <Printer size={16} /> {t('printReceipt')}
+          <Printer size={16} /> {isDelivery ? t('printDeliveryReceipt') : t('printReceipt')}
         </button>
         <Link
-          href="/track"
+          href={`/track?orderNumber=${encodeURIComponent(order.orderNumber)}`}
           data-testid="link-track-success"
           className="inline-flex items-center gap-2 rounded-xl bg-primary px-5 py-3 text-sm font-bold text-primary-foreground shadow-md hover:bg-primary/90 transition-colors"
         >
@@ -3898,22 +4030,169 @@ function OrderSuccess({ order, onReset }: { order: Order; onReset: () => void })
 }
 
 function TrackPage() {
-  const { t, language, setLanguage } = useLanguage();
-  const [mode, setMode] = useState<'orderNumber' | 'phone'>('orderNumber');
-  const [value, setValue] = useState('');
-  const [params, setParams] = useState<{ orderNumber?: string; phone?: string }>({});
-  const trackQuery = useTrackOrder(params, { query: { enabled: Boolean(params.orderNumber || params.phone), queryKey: getTrackOrderQueryKey(params) } });
+  const { t, language } = useLanguage();
+  const initialQuery = useMemo(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const orderNumber = normalizeDigitsToAscii((sp.get('orderNumber') || '').trim().replace(/^#+/, ''));
+      const phone = normalizeDigitsToAscii((sp.get('phone') || '').trim());
+      return { orderNumber, phone };
+    } catch {
+      return { orderNumber: '', phone: '' };
+    }
+  }, []);
+
+  const [mode, setMode] = useState<'orderNumber' | 'phone'>(
+    initialQuery.phone && !initialQuery.orderNumber ? 'phone' : 'orderNumber',
+  );
+  const [value, setValue] = useState(initialQuery.orderNumber || initialQuery.phone);
+  const [params, setParams] = useState<{ orderNumber?: string; phone?: string }>(() =>
+    initialQuery.orderNumber
+      ? { orderNumber: initialQuery.orderNumber }
+      : initialQuery.phone
+      ? { phone: initialQuery.phone }
+      : {},
+  );
+  const trackQuery = useTrackOrder(params, {
+    query: { enabled: Boolean(params.orderNumber || params.phone), queryKey: getTrackOrderQueryKey(params) },
+  });
   const orders = Array.isArray(trackQuery.data) ? trackQuery.data : [];
-  return <div className="min-h-[100dvh] bg-background surface-grid"><PublicHeader /><main className="mx-auto max-w-4xl px-5 pb-20 pt-12 md:px-10 md:pt-24"><div className="mx-auto max-w-xl text-center"><div className="mx-auto grid size-14 place-items-center rounded-2xl bg-[hsl(38_74%_63%/0.25)] text-[hsl(164_31%_18%)]"><Search size={22} /></div><p className="mt-6 text-xs font-bold uppercase tracking-[0.2em] text-[hsl(9_54%_63%)]">{t('pickupStarts')}</p><h1 className="mt-3 font-display text-5xl">{t('findOrder')}</h1><p className="mt-4 text-sm leading-6 text-muted-foreground">{t('trackHelp')}</p><div className="mt-8 rounded-2xl border border-border bg-card p-2 shadow-sm"><div className="grid grid-cols-2 gap-1 rounded-xl bg-muted p-1"><button type="button" data-testid="button-track-order-number" onClick={() => setMode('orderNumber')} className={`rounded-lg py-2 text-xs font-bold transition-colors ${mode === 'orderNumber' ? 'bg-card shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>{t('orderNumber')}</button><button type="button" data-testid="button-track-phone" onClick={() => setMode('phone')} className={`rounded-lg py-2 text-xs font-bold transition-colors ${mode === 'phone' ? 'bg-card shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>{t('mobile')}</button></div><div className="mt-3 flex gap-2"><input data-testid="input-track-value" value={value} onChange={(e) => setValue(e.target.value)} placeholder={mode === 'orderNumber' ? (language === 'ar' ? 'مثال: 83921' : 'e.g. 83921') : (language === 'ar' ? 'مثال: 010 1234 5678' : 'e.g. 010 1234 5678')} className="min-w-0 flex-1 rounded-xl border border-input bg-background px-4 py-3 text-sm outline-none focus:border-primary" /><button type="button" data-testid="button-find-order" disabled={!value.trim() || trackQuery.isFetching} onClick={() => setParams(mode === 'orderNumber' ? { orderNumber: value.trim() } : { phone: value.trim() })} className="rounded-xl bg-primary px-4 py-3 text-sm font-bold text-primary-foreground hover:bg-primary/90 active:scale-95 transition-all disabled:opacity-40">{trackQuery.isFetching ? <Loader2 size={17} className="animate-spin" /> : t('find')}</button></div></div></div>{trackQuery.isError && <div className="mx-auto mt-8 max-w-xl"><QueryError retry={() => trackQuery.refetch()} /></div>}{params.orderNumber || params.phone ? !trackQuery.isLoading && !trackQuery.isError && orders.length === 0 ? <div className="mx-auto mt-8 max-w-xl rounded-2xl border border-dashed border-border p-10 text-center"><p className="font-display text-2xl">{t('noOrder')}</p><p className="mt-2 text-sm text-muted-foreground">{t('checkDetails')}</p></div> : <div className="mt-10 space-y-4">{orders.map((order) => <TrackCard key={order.id} order={order} />)}</div> : null}</main></div>;
+
+  const handleTrackSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned =
+      mode === 'orderNumber'
+        ? normalizeDigitsToAscii(value.trim()).replace(/^#+/, '')
+        : normalizeDigitsToAscii(value.trim());
+    if (!cleaned) return;
+    const nextParams = mode === 'orderNumber' ? { orderNumber: cleaned } : { phone: cleaned };
+    const isSame =
+      nextParams.orderNumber === params.orderNumber && nextParams.phone === params.phone;
+    if (isSame) {
+      void trackQuery.refetch();
+    } else {
+      setParams(nextParams);
+    }
+  };
+
+  const trackErrorMsg = trackQuery.isError
+    ? extractCleanApiError(trackQuery.error, '')
+    : '';
+  const isClientStatusError =
+    trackQuery.error instanceof ApiError &&
+    trackQuery.error.status >= 400 &&
+    trackQuery.error.status < 500 &&
+    Boolean(trackErrorMsg);
+
+  return (
+    <div className="min-h-[100dvh] bg-background surface-grid">
+      <PublicHeader />
+      <main className="mx-auto max-w-4xl px-5 pb-20 pt-12 md:px-10 md:pt-24">
+        <div className="mx-auto max-w-xl text-center">
+          <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-[hsl(38_74%_63%/0.25)] text-[hsl(164_31%_18%)]">
+            <Search size={22} />
+          </div>
+          <p className="mt-6 text-xs font-bold uppercase tracking-[0.2em] text-[hsl(9_54%_63%)]">
+            {t('pickupStarts')}
+          </p>
+          <h1 className="mt-3 font-display text-5xl">{t('findOrder')}</h1>
+          <p className="mt-4 text-sm leading-6 text-muted-foreground">{t('trackHelp')}</p>
+          <div className="mt-8 rounded-2xl border border-border bg-card p-2 shadow-sm">
+            <div className="grid grid-cols-2 gap-1 rounded-xl bg-muted p-1">
+              <button
+                type="button"
+                aria-pressed={mode === 'orderNumber'}
+                data-testid="button-track-order-number"
+                onClick={() => setMode('orderNumber')}
+                className={`rounded-lg py-2 text-xs font-bold transition-colors ${
+                  mode === 'orderNumber' ? 'bg-card shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {t('orderNumber')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={mode === 'phone'}
+                data-testid="button-track-phone"
+                onClick={() => setMode('phone')}
+                className={`rounded-lg py-2 text-xs font-bold transition-colors ${
+                  mode === 'phone' ? 'bg-card shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {t('mobile')}
+              </button>
+            </div>
+            <form onSubmit={handleTrackSubmit} className="mt-3 flex gap-2">
+              <input
+                aria-label={mode === 'orderNumber' ? t('orderNumber') : t('mobile')}
+                type={mode === 'phone' ? 'tel' : 'text'}
+                inputMode={mode === 'phone' ? 'tel' : 'text'}
+                data-testid="input-track-value"
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                placeholder={
+                  mode === 'orderNumber'
+                    ? language === 'ar'
+                      ? 'مثال: 83921'
+                      : 'e.g. 83921'
+                    : language === 'ar'
+                    ? 'مثال: 010 1234 5678'
+                    : 'e.g. 010 1234 5678'
+                }
+                className="min-w-0 flex-1 rounded-xl border border-input bg-background px-4 py-3 text-sm outline-none focus:border-primary"
+              />
+              <button
+                type="submit"
+                data-testid="button-find-order"
+                disabled={!value.trim() || trackQuery.isFetching}
+                className="rounded-xl bg-primary px-4 py-3 text-sm font-bold text-primary-foreground hover:bg-primary/90 active:scale-95 transition-all disabled:opacity-40"
+              >
+                {trackQuery.isFetching ? <Loader2 size={17} className="animate-spin" /> : t('find')}
+              </button>
+            </form>
+          </div>
+        </div>
+        {trackQuery.isError && (
+          <div className="mx-auto mt-8 max-w-xl">
+            {isClientStatusError ? (
+              <div
+                role="alert"
+                className="rounded-2xl border border-destructive/30 bg-destructive/10 p-5 text-center text-sm font-semibold text-destructive"
+              >
+                {trackErrorMsg}
+              </div>
+            ) : (
+              <QueryError retry={() => trackQuery.refetch()} />
+            )}
+          </div>
+        )}
+        {params.orderNumber || params.phone ? (
+          !trackQuery.isLoading && !trackQuery.isError && orders.length === 0 ? (
+            <div className="mx-auto mt-8 max-w-xl rounded-2xl border border-dashed border-border p-10 text-center">
+              <p className="font-display text-2xl">{t('noOrder')}</p>
+              <p className="mt-2 text-sm text-muted-foreground">{t('checkDetails')}</p>
+            </div>
+          ) : (
+            <div className="mt-10 space-y-4">
+              {orders.map((order) => (
+                <TrackCard key={order.id} order={order} />
+              ))}
+            </div>
+          )
+        ) : null}
+      </main>
+    </div>
+  );
 }
 
 function TrackCard({ order }: { order: Order }) {
-  const { language, t } = useLanguage();
+  const { language, t, formatMoney } = useLanguage();
   const statuses: OrderStatus[] = ['pending', 'accepted', 'preparing', 'ready', 'delivered'];
   const currentIndex = statuses.indexOf(order.status);
   const deposit = order.depositAmount ?? 0;
   const remaining = order.remainingBalance !== undefined ? order.remainingBalance : Math.max(0, order.totalPrice - deposit);
   const isPaid = order.paymentStatus === 'paid' || (remaining <= 0 && order.totalPrice > 0);
+  const isRejected = order.status === 'rejected';
 
   return (
     <article data-testid={`card-tracked-order-${order.id}`} className="rounded-2xl border border-border bg-card p-5 md:p-7 overflow-hidden">
@@ -3939,27 +4218,47 @@ function TrackCard({ order }: { order: Order }) {
           <StatusPill status={order.status} />
         </div>
       </div>
-      <div className="mt-8 flex items-start">
-        {statuses.map((status, index) => (
-          <div key={status} className="flex flex-1 flex-col items-center gap-2 text-center">
-            <div className={`relative grid size-8 place-items-center rounded-full border-2 ${index <= currentIndex ? 'border-[hsl(38_74%_63%)] bg-[hsl(38_74%_63%)] text-[hsl(164_31%_18%)]' : 'border-border text-muted-foreground'}`}>
-              {index < currentIndex ? <Check size={14} /> : <span className="text-[10px]">{index + 1}</span>}
-              {index < statuses.length - 1 && <span className={`absolute top-1/2 h-0.5 -translate-y-1/2 ltr:left-7 rtl:right-7 w-[calc(100%+1.5rem)] sm:w-[calc(100%+2rem)] transition-colors pointer-events-none ${index < currentIndex ? 'bg-[hsl(38_74%_63%)]' : 'bg-border'}`} />}
+      {isRejected ? (
+        <div className="mt-6 rounded-xl border border-destructive/30 bg-destructive/8 p-4 text-center">
+          <p className="text-sm font-bold text-destructive">{t('orderDeclinedTitle')}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{t('orderDeclinedHint')}</p>
+        </div>
+      ) : (
+        <div className="mt-8 grid grid-cols-5 items-start">
+          {statuses.map((status, index) => (
+            <div key={status} className="relative flex flex-col items-center gap-2 text-center">
+              {index < statuses.length - 1 && (
+                <span
+                  aria-hidden="true"
+                  className={`absolute top-4 start-1/2 w-full h-0.5 transition-colors pointer-events-none ${
+                    index < currentIndex ? 'bg-[hsl(38_74%_63%)]' : 'bg-border'
+                  }`}
+                />
+              )}
+              <div
+                className={`relative z-10 grid size-8 place-items-center rounded-full border-2 bg-card ${
+                  index <= currentIndex
+                    ? 'border-[hsl(38_74%_63%)] bg-[hsl(38_74%_63%)] text-[hsl(164_31%_18%)]'
+                    : 'border-border text-muted-foreground'
+                }`}
+              >
+                {index < currentIndex ? <Check size={14} /> : <span className="text-[10px]">{index + 1}</span>}
+              </div>
+              <span className="text-[10px] font-bold leading-4 text-muted-foreground px-0.5">{getStatusLabel(status, language)}</span>
             </div>
-            <span className="text-[10px] font-bold leading-4 text-muted-foreground">{getStatusLabel(status, language)}</span>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
       <div className="mt-7 grid gap-3 border-t border-border pt-5 text-sm sm:grid-cols-4">
         <div>
           <p className="text-xs text-muted-foreground">
             {order.deliveryMethod === 'delivery' ? t('deliveryDate') : t('pickup')}
           </p>
           <p className="mt-1 font-semibold">{formatDualDate(order.pickupDate, language)} — {formatPickupTimeSlot(order.pickupTime, language)}</p>
-          {order.deliveryMethod === 'delivery' && order.deliveryAddress && (
+          {order.deliveryMethod === 'delivery' && (
             <p className="mt-1 text-[11px] text-muted-foreground flex items-center gap-1">
               <MapPin size={11} className="shrink-0" />
-              <span className="truncate">{order.deliveryAddress}</span>
+              <span className="truncate">{t('deliveryScheduledBadge')}</span>
             </p>
           )}
         </div>
@@ -3969,19 +4268,19 @@ function TrackCard({ order }: { order: Order }) {
         </div>
         <div>
           <p className="text-xs text-muted-foreground">{t('total')}</p>
-          <p className="mt-1 font-mono-ui text-xs font-bold text-primary">{money.format(order.totalPrice)}</p>
+          <p className="mt-1 font-mono-ui text-xs font-bold text-primary">{formatMoney(order.totalPrice)}</p>
         </div>
         <div>
           <p className="text-xs text-muted-foreground">{language === 'ar' ? 'العربون / المتبقي' : 'Deposit / Remaining'}</p>
           <p className="mt-1 font-mono-ui text-xs font-bold">
             {deposit > 0 ? (
-              <span className="text-[hsl(38_74%_45%)]">{money.format(deposit)}</span>
+              <span className="text-[hsl(38_74%_45%)]">{formatMoney(deposit)}</span>
             ) : (
               <span className="text-muted-foreground">{language === 'ar' ? 'بدون عربون' : 'No deposit'}</span>
             )}
             {' · '}
             <span className={remaining > 0 ? 'text-[hsl(9_54%_55%)]' : 'text-[hsl(153_38%_30%)]'}>
-              {remaining > 0 ? (language === 'ar' ? `باقي ${money.format(remaining)}` : `${money.format(remaining)} left`) : (language === 'ar' ? 'مسدد' : 'Paid')}
+              {remaining > 0 ? (language === 'ar' ? `باقي ${formatMoney(remaining)}` : `${formatMoney(remaining)} left`) : (language === 'ar' ? 'مسدد' : 'Paid')}
             </span>
           </p>
         </div>
@@ -9583,15 +9882,19 @@ function TeamPage() {
       )}
 
       <ChangePasswordDialog isOpen={passwordDialogOpen} onClose={() => setPasswordDialogOpen(false)} />
-      <StaffCredentialsModal
-        member={editingCredentialsMember}
-        language={language}
-        onClose={() => setEditingCredentialsMember(null)}
-        onUpdated={() => {
-          queryClient.invalidateQueries({ queryKey: getListStaffUsersQueryKey() });
-          queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
-        }}
-      />
+      {editingCredentialsMember && (
+        <Suspense fallback={null}>
+          <StaffCredentialsModal
+            member={editingCredentialsMember}
+            language={language}
+            onClose={() => setEditingCredentialsMember(null)}
+            onUpdated={() => {
+              queryClient.invalidateQueries({ queryKey: getListStaffUsersQueryKey() });
+              queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -9942,7 +10245,9 @@ function EmployeeRevenueProfilePage() {
       </section>
 
       {printingDay && (
-        <PrintableEmployeeDailyReport employee={employee} day={printingDay} />
+        <Suspense fallback={null}>
+          <PrintableEmployeeDailyReport employee={employee} day={printingDay} />
+        </Suspense>
       )}
     </div>
   );
@@ -10467,11 +10772,9 @@ function BuiltInSignInPage() {
 function SignInPage() {
   if (isClerkEnabled) {
     return (
-      <div className="surface-grid flex min-h-[100dvh] items-center justify-center bg-background px-4 py-8">
-        <div className="w-full">
-          <SignIn routing="path" path={`${basePath}${STAFF_PORTAL_PATH}`} signUpUrl={`${basePath}${STAFF_PORTAL_PATH}/register`} fallbackRedirectUrl={`${basePath}/admin`} />
-        </div>
-      </div>
+      <Suspense fallback={<PageLoader />}>
+        <LazyClerkSignInView />
+      </Suspense>
     );
   }
   return <BuiltInSignInPage />;
@@ -10480,11 +10783,9 @@ function SignInPage() {
 function SignUpPage() {
   if (isClerkEnabled) {
     return (
-      <div className="surface-grid flex min-h-[100dvh] items-center justify-center bg-background px-4 py-8">
-        <div className="w-full">
-          <SignUp routing="path" path={`${basePath}${STAFF_PORTAL_PATH}/register`} signInUrl={`${basePath}${STAFF_PORTAL_PATH}`} fallbackRedirectUrl={`${basePath}/admin`} />
-        </div>
-      </div>
+      <Suspense fallback={<PageLoader />}>
+        <LazyClerkSignUpView />
+      </Suspense>
     );
   }
   return <BuiltInSignInPage />;
@@ -10555,9 +10856,11 @@ function AdminGuard({ children }: { children: ReactNode }) {
     const status = (staffAccessQuery.error as { status?: number }).status;
     if (status === 403) return <AdminAccessDenied />;
     if (status === 401) {
-      localStorage.removeItem('local_admin_session');
-      localStorage.removeItem('staff_token');
-      localStorage.removeItem('local_staff_role');
+      try {
+        localStorage.removeItem('local_admin_session');
+        localStorage.removeItem('staff_token');
+        localStorage.removeItem('local_staff_role');
+      } catch {}
       return <Redirect to={STAFF_PORTAL_PATH} />;
     }
     return <QueryError retry={() => staffAccessQuery.refetch()} />;
@@ -10565,21 +10868,6 @@ function AdminGuard({ children }: { children: ReactNode }) {
   if (isClerkEnabled && staffAccessQuery.data?.setupAvailable) return <OwnerSetupPage />;
   if (!staffAccessQuery.data?.staffAccess) return <AdminAccessDenied />;
   return <StaffAccessProvider access={staffAccessQuery.data}>{children}</StaffAccessProvider>;
-}
-
-function ClerkQueryClientCacheInvalidator() {
-  const { addListener } = useClerk();
-  const currentQueryClient = useQueryClient();
-  const previousUserId = useRef<string | null | undefined>(undefined);
-  useEffect(() => {
-    const unsubscribe = addListener(({ user }) => {
-      const userId = user?.id ?? null;
-      if (previousUserId.current !== undefined && previousUserId.current !== userId) currentQueryClient.clear();
-      previousUserId.current = userId;
-    });
-    return unsubscribe;
-  }, [addListener, currentQueryClient]);
-  return null;
 }
 
 function AdminHome() {
@@ -10624,14 +10912,26 @@ function Router() {
 
 function UnifiedAuthProvider({ children }: { children: ReactNode }) {
   const [, setLocation] = useLocation();
-  const [isSignedIn, setIsSignedIn] = useState(
-    () => localStorage.getItem('local_admin_session') === 'true' || Boolean(localStorage.getItem('staff_token'))
-  );
+  const [isSignedIn, setIsSignedIn] = useState(() => {
+    try {
+      const role = localStorage.getItem('local_staff_role');
+      return (
+        localStorage.getItem('local_admin_session') === 'true' ||
+        role === 'owner' ||
+        role === 'staff'
+      );
+    } catch {
+      return false;
+    }
+  });
 
   const signOut = async (options?: { redirectUrl?: string }) => {
-    localStorage.removeItem('local_admin_session');
-    localStorage.removeItem('staff_token');
-    localStorage.removeItem('local_staff_role');
+    try {
+      localStorage.removeItem('local_admin_session');
+      localStorage.removeItem('staff_token');
+      localStorage.removeItem('local_staff_role');
+      localStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
+    } catch {}
     try {
       await fetch('/api/staff/logout', { method: 'POST', credentials: 'include' });
     } catch {
@@ -10661,15 +10961,15 @@ function UnifiedAuthProvider({ children }: { children: ReactNode }) {
       clearTimeout(timeoutId);
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
-        if (role === 'owner') {
-          localStorage.setItem('local_admin_session', 'true');
-        } else {
-          localStorage.removeItem('local_admin_session');
-        }
-        localStorage.setItem('local_staff_role', role);
-        if (data.token) {
-          localStorage.setItem('staff_token', data.token);
-        }
+        try {
+          if (role === 'owner') {
+            localStorage.setItem('local_admin_session', 'true');
+          } else {
+            localStorage.removeItem('local_admin_session');
+          }
+          localStorage.setItem('local_staff_role', role);
+          localStorage.removeItem('staff_token');
+        } catch {}
         setIsSignedIn(true);
         await queryClient.invalidateQueries({ queryKey: getGetStaffAccessQueryKey() });
         return { success: true };
@@ -10699,52 +10999,18 @@ function UnifiedAuthProvider({ children }: { children: ReactNode }) {
   return <UnifiedAuthContext.Provider value={value}>{children}</UnifiedAuthContext.Provider>;
 }
 
-function ClerkBridge({ children }: { children: ReactNode }) {
-  const { isLoaded, isSignedIn } = useAuth();
-  const { signOut } = useClerk();
-
-  const handleSignOut = async (options?: { redirectUrl?: string }) => {
-    await signOut({ redirectUrl: options?.redirectUrl || basePath || '/' });
-  };
-
-  const value = useMemo(
-    () => ({
-      isLoaded,
-      isSignedIn: Boolean(isSignedIn),
-      signOut: handleSignOut,
-      signIn: async () => ({ success: true }),
-    }),
-    [isLoaded, isSignedIn, signOut],
-  );
-
-  return <UnifiedAuthContext.Provider value={value}>{children}</UnifiedAuthContext.Provider>;
-}
-
 function AppWithAuth() {
-  const [, setLocation] = useLocation();
-
   if (isClerkEnabled) {
     return (
-      <ClerkProvider
-        publishableKey={clerkPubKey}
-        proxyUrl={clerkProxyUrl}
-        appearance={clerkAppearance}
-        signInUrl={`${basePath}${STAFF_PORTAL_PATH}`}
-        signUpUrl={`${basePath}${STAFF_PORTAL_PATH}/register`}
-        localization={{
-          signIn: { start: { title: 'أهلًا بعودتك', subtitle: 'سجّل الدخول لفتح المحل' } },
-          signUp: { start: { title: 'انضم لفريق المحل', subtitle: 'أنشئ صلاحية المحل' } },
-        }}
-        routerPush={(to) => setLocation(stripBase(to))}
-        routerReplace={(to) => setLocation(stripBase(to), { replace: true })}
-      >
-        <QueryClientProvider client={queryClient}>
-          <ClerkBridge>
-            <ClerkQueryClientCacheInvalidator />
-            <Router />
-          </ClerkBridge>
-        </QueryClientProvider>
-      </ClerkProvider>
+      <Suspense fallback={<PageLoader />}>
+        <LazyClerkAppShell
+          rawClerkKey={rawClerkKey}
+          clerkProxyUrl={clerkProxyUrl}
+          queryClient={queryClient}
+        >
+          <Router />
+        </LazyClerkAppShell>
+      </Suspense>
     );
   }
 

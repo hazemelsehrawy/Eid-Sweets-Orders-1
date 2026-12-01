@@ -167,11 +167,7 @@ export function WhatsAppBroadcastModal({
   const { data: customers = [], isLoading, isFetching, error, refetch } = useQuery<CustomerSummary[]>({
     queryKey: ['/api/customers'],
     queryFn: async () => {
-      const staffToken = localStorage.getItem('staff_token');
-      const headers: Record<string, string> = {
-        ...(staffToken ? { 'x-staff-session': staffToken, Authorization: `Bearer ${staffToken}` } : {}),
-      };
-      const res = await fetch('/api/customers', { headers, credentials: 'include' });
+      const res = await fetch('/api/customers', { credentials: 'include' });
       if (!res.ok) {
         throw new Error('Failed to fetch customers');
       }

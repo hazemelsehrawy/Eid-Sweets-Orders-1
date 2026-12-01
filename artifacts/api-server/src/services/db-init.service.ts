@@ -97,9 +97,13 @@ export async function ensureDatabaseSchema(): Promise<void> {
         status varchar(32) NOT NULL DEFAULT 'pending',
         staff_access boolean NOT NULL DEFAULT false,
         permissions jsonb NOT NULL DEFAULT '[]'::jsonb,
+        token_version integer NOT NULL DEFAULT 1,
         created_at timestamp with time zone NOT NULL DEFAULT now(),
         updated_at timestamp with time zone NOT NULL DEFAULT now()
       );
+
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 1;
 
       DO $$ BEGIN
         IF EXISTS (
@@ -161,19 +165,49 @@ export async function ensureDatabaseSchema(): Promise<void> {
         updated_at timestamp with time zone NOT NULL DEFAULT now()
       );
 
+      CREATE INDEX IF NOT EXISTS categories_is_active_idx ON categories (is_active);
       CREATE INDEX IF NOT EXISTS orders_pickup_date_idx ON orders (pickup_date);
       CREATE INDEX IF NOT EXISTS orders_phone_number_idx ON orders (phone_number);
       CREATE INDEX IF NOT EXISTS orders_status_idx ON orders (status);
       CREATE INDEX IF NOT EXISTS orders_created_at_idx ON orders (created_at);
+      CREATE INDEX IF NOT EXISTS orders_status_created_at_idx ON orders (status, created_at);
+      CREATE INDEX IF NOT EXISTS orders_status_pickup_date_idx ON orders (status, pickup_date);
       CREATE INDEX IF NOT EXISTS orders_delivered_by_user_idx ON orders (delivered_by_user_id);
       CREATE INDEX IF NOT EXISTS orders_shift_id_idx ON orders (shift_id);
       CREATE INDEX IF NOT EXISTS orders_delivery_method_idx ON orders (delivery_method);
       CREATE INDEX IF NOT EXISTS order_items_order_id_idx ON order_items (order_id);
+      CREATE INDEX IF NOT EXISTS order_items_category_id_idx ON order_items (category_id);
+      CREATE INDEX IF NOT EXISTS order_items_cat_unit_idx ON order_items (category_id, unit);
       CREATE INDEX IF NOT EXISTS users_username_idx ON users (username);
       CREATE INDEX IF NOT EXISTS users_role_idx ON users (role);
       CREATE INDEX IF NOT EXISTS staff_shifts_user_id_idx ON staff_shifts (user_id);
       CREATE INDEX IF NOT EXISTS staff_shifts_shift_date_idx ON staff_shifts (shift_date);
       CREATE INDEX IF NOT EXISTS staff_shifts_user_status_idx ON staff_shifts (user_id, status);
+
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'categories_stock_quantity_check') THEN
+          ALTER TABLE categories ADD CONSTRAINT categories_stock_quantity_check CHECK (stock_quantity >= 0) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'categories_half_kilo_stock_check') THEN
+          ALTER TABLE categories ADD CONSTRAINT categories_half_kilo_stock_check CHECK (half_kilo_stock >= 0) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'orders_total_price_check') THEN
+          ALTER TABLE orders ADD CONSTRAINT orders_total_price_check CHECK (total_price >= 0) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'orders_deposit_amount_check') THEN
+          ALTER TABLE orders ADD CONSTRAINT orders_deposit_amount_check CHECK (deposit_amount >= 0) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'orders_remaining_balance_check') THEN
+          ALTER TABLE orders ADD CONSTRAINT orders_remaining_balance_check CHECK (remaining_balance >= 0) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'order_items_quantity_check') THEN
+          ALTER TABLE order_items ADD CONSTRAINT order_items_quantity_check CHECK (quantity > 0) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'order_items_subtotal_check') THEN
+          ALTER TABLE order_items ADD CONSTRAINT order_items_subtotal_check CHECK (subtotal >= 0) NOT VALID;
+        END IF;
+      EXCEPTION WHEN duplicate_object THEN NULL;
+      END $$;
     `);
     schemaEnsured = true;
   } catch (err) {

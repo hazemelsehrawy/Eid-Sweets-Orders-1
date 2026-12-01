@@ -85,6 +85,7 @@ import {
   InsufficientStockError,
   OrderValidationError,
   escapeLikePattern,
+  toAsciiDigits,
   maskCustomerName,
   maskPhoneNumber,
   maskDeliveryAddress,
@@ -255,6 +256,41 @@ const UpdateStaffCredentialsBodySchema = z
     message: "يرجى إدخال اسم مستخدم جديد أو كلمة مرور جديدة",
   });
 
+const DB_UNAVAILABLE_ERROR = "الخدمة غير متاحة مؤقتاً. يرجى المحاولة مرة أخرى بعد قليل.";
+
+function isMemoryFallbackAllowed(): boolean {
+  return !process.env.DATABASE_URL || process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
+}
+
+function sendDbUnavailable(res: Response): void {
+  res.setHeader("Cache-Control", "no-store");
+  res.status(503).json({ error: DB_UNAVAILABLE_ERROR });
+}
+
+function toPublicCategory(cat: {
+  id: number;
+  name: string;
+  unit: string;
+  pricePerUnit: number;
+  halfKiloPrice: number | null;
+  imageUrl: string | null;
+  isActive: boolean;
+  availableStock: number;
+  availableHalfKiloStock: number;
+}) {
+  return {
+    id: cat.id,
+    name: cat.name,
+    unit: cat.unit,
+    pricePerUnit: cat.pricePerUnit,
+    halfKiloPrice: cat.halfKiloPrice,
+    imageUrl: cat.imageUrl,
+    isActive: cat.isActive,
+    availableStock: cat.availableStock,
+    availableHalfKiloStock: cat.availableHalfKiloStock,
+  };
+}
+
 const HardenedCreateOrderBody = CreateOrderBody.extend({
   customerName: z.string().trim().min(2).max(160),
   phoneNumber: z.string().trim().min(7).max(32),
@@ -262,11 +298,25 @@ const HardenedCreateOrderBody = CreateOrderBody.extend({
   deliveryMethod: z.enum(["pickup", "delivery"]).default("pickup"),
   deliveryAddress: z.string().max(300).nullish(),
   notes: z.string().max(500).optional(),
+  paymentMethod: z.enum(["cash", "instapay", "vodafone_cash", "card"]).optional(),
+  paymentStatus: z.enum(["unpaid", "partially_paid", "paid"]).optional(),
+  items: z
+    .array(
+      z.object({
+        categoryId: z.number().int().positive(),
+        quantity: z.number().finite().min(0.25).max(1000),
+        unit: z.enum(["kilo", "half_kilo", "box", "piece"]).optional(),
+      }),
+    )
+    .min(1)
+    .max(50),
 });
 
 const HardenedUpdateOrderBody = UpdateOrderBody.extend({
   deliveryMethod: z.enum(["pickup", "delivery"]).optional(),
   deliveryAddress: z.string().max(300).nullish(),
+  paymentMethod: z.enum(["cash", "instapay", "vodafone_cash", "card"]).optional(),
+  paymentStatus: z.enum(["unpaid", "partially_paid", "paid"]).optional(),
 });
 
 /* ========================================================================== */
@@ -355,7 +405,7 @@ router.post("/staff/claim-owner", sensitiveRateLimitMiddleware("claim-owner"), a
 // SEC-04 & SEC-06: Hardened Staff Login
 router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, res) => {
   try {
-    const botCheck = await verifyPublicFormSubmission(req);
+    const botCheck = await verifyPublicFormSubmission(req, { expectedAction: "login" });
     if (!botCheck.ok) {
       res.status(botCheck.status).json({ error: botCheck.error, code: botCheck.code });
       return;
@@ -452,8 +502,8 @@ router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, r
       return;
     }
 
-    const token = createSessionToken(targetUser.id);
-    // SEC-06: Strict SameSite cookie flags
+    const token = createSessionToken(targetUser.id, SESSION_SECRET, targetUser.tokenVersion ?? 1);
+    // SEC-06: Strict SameSite cookie flags (cookie-only web auth — omit raw token from JSON)
     res.cookie("staff_session", token, {
       httpOnly: true,
       sameSite: "strict",
@@ -468,7 +518,6 @@ router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, r
 
     res.json({
       success: true,
-      token,
       role: targetUser.role,
       user: {
         userId: String(targetUser.id),
@@ -488,7 +537,7 @@ router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, r
 
 router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (req, res) => {
   try {
-    const botCheck = await verifyPublicFormSubmission(req);
+    const botCheck = await verifyPublicFormSubmission(req, { expectedAction: "register" });
     if (!botCheck.ok) {
       res.status(botCheck.status).json({ error: botCheck.error, code: botCheck.code });
       return;
@@ -549,6 +598,10 @@ router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (
         return;
       } catch (err) {
         console.error("Register DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
       }
     }
 
@@ -620,14 +673,33 @@ router.post("/staff/change-password", sensitiveRateLimitMiddleware("change-passw
     }
 
     const newHash = hashPassword(String(newPassword));
+    let nextTokenVersion = (targetUser.tokenVersion ?? 1) + 1;
     if (process.env.DATABASE_URL) {
-      await db
+      const [updated] = await db
         .update(usersTable)
-        .set({ passwordHash: newHash, updatedAt: new Date() })
-        .where(eq(usersTable.id, userIdNum));
+        .set({
+          passwordHash: newHash,
+          tokenVersion: sql`${usersTable.tokenVersion} + 1`,
+          updatedAt: new Date(),
+        })
+        .where(eq(usersTable.id, userIdNum))
+        .returning({ tokenVersion: usersTable.tokenVersion });
+      if (updated?.tokenVersion) {
+        nextTokenVersion = updated.tokenVersion;
+      }
     } else {
       targetUser.passwordHash = newHash;
+      targetUser.tokenVersion = nextTokenVersion;
     }
+
+    const rotatedToken = createSessionToken(userIdNum, SESSION_SECRET, nextTokenVersion);
+    res.cookie("staff_session", rotatedToken, {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
 
     res.json({ success: true, message: "تم تغيير كلمة المرور بنجاح" });
   } catch (error) {
@@ -635,7 +707,23 @@ router.post("/staff/change-password", sensitiveRateLimitMiddleware("change-passw
   }
 });
 
-router.post("/staff/logout", (_req, res) => {
+router.post("/staff/logout", async (req, res) => {
+  try {
+    const user = await getAuthenticatedUser(req);
+    const userIdNum = user ? parseInt(user.id, 10) : NaN;
+    if (Number.isInteger(userIdNum) && userIdNum > 0) {
+      if (process.env.DATABASE_URL) {
+        await db
+          .update(usersTable)
+          .set({ tokenVersion: sql`${usersTable.tokenVersion} + 1`, updatedAt: new Date() })
+          .where(eq(usersTable.id, userIdNum))
+          .catch(() => {});
+      } else {
+        const found = fallbackUsers.find((u) => u.id === userIdNum);
+        if (found) found.tokenVersion = (found.tokenVersion ?? 1) + 1;
+      }
+    }
+  } catch {}
   res.clearCookie("staff_session", { path: "/" });
   res.json({ success: true });
 });
@@ -852,7 +940,10 @@ router.patch(
       if (process.env.DATABASE_URL) {
         const patchValues: Record<string, any> = { updatedAt: new Date() };
         if (nextUsername !== undefined) patchValues.username = nextUsername;
-        if (nextPasswordHash !== undefined) patchValues.passwordHash = nextPasswordHash;
+        if (nextPasswordHash !== undefined) {
+          patchValues.passwordHash = nextPasswordHash;
+          patchValues.tokenVersion = sql`${usersTable.tokenVersion} + 1`;
+        }
 
         const [dbUpdated] = await db
           .update(usersTable)
@@ -862,7 +953,10 @@ router.patch(
         updated = dbUpdated;
       } else {
         if (nextUsername !== undefined) target.username = nextUsername;
-        if (nextPasswordHash !== undefined) target.passwordHash = nextPasswordHash;
+        if (nextPasswordHash !== undefined) {
+          target.passwordHash = nextPasswordHash;
+          target.tokenVersion = (target.tokenVersion ?? 1) + 1;
+        }
         updated = target;
       }
 
@@ -970,44 +1064,54 @@ router.get("/categories", async (req, res, next) => {
         req.headers["x-staff-session"] ||
         req.headers.authorization,
     );
-    if (!hasStaffCreds) {
-      res.setHeader("Cache-Control", "public, s-maxage=10, stale-while-revalidate=30");
-    }
+    const authUser = hasStaffCreds ? await getAuthenticatedUser(req) : null;
+    const isStaffViewer = Boolean(authUser && hasStaffAccess(authUser));
 
     await ensureSeedCategories();
-    const activeReservations = await getActiveReservations();
 
     if (process.env.DATABASE_URL) {
       try {
+        const activeReservations = await getActiveReservations();
         const rows = await db
           .select()
           .from(categoriesTable)
           .where(eq(categoriesTable.isActive, true))
           .orderBy(asc(categoriesTable.id));
 
-        res.json(rows.map((row) => toCategory(row, activeReservations.get(row.id))));
+        if (!hasStaffCreds) {
+          res.setHeader("Cache-Control", "public, s-maxage=10, stale-while-revalidate=30");
+        }
+        const mapped = rows.map((row) => toCategory(row, activeReservations.get(row.id)));
+        res.json(isStaffViewer ? mapped : mapped.map(toPublicCategory));
         return;
       } catch (err) {
         console.error("List categories DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
       }
     }
 
-    res.json(
-      fallbackCategories
-        .filter((c) => c.isActive)
-        .map((c) => {
-          const resMap = activeReservations.get(c.id);
-          const reservedStock = resMap?.regular ?? 0;
-          const reservedHalfKiloStock = resMap?.halfKilo ?? 0;
-          return {
-            ...c,
-            reservedStock,
-            reservedHalfKiloStock,
-            availableStock: Math.max(0, Number((c.stockQuantity - reservedStock).toFixed(2))),
-            availableHalfKiloStock: Math.max(0, Number((c.halfKiloStock - reservedHalfKiloStock).toFixed(2))),
-          };
-        }),
-    );
+    const activeReservations = await getActiveReservations();
+    if (!hasStaffCreds) {
+      res.setHeader("Cache-Control", "public, s-maxage=10, stale-while-revalidate=30");
+    }
+    const fallbackMapped = fallbackCategories
+      .filter((c) => c.isActive)
+      .map((c) => {
+        const resMap = activeReservations.get(c.id);
+        const reservedStock = resMap?.regular ?? 0;
+        const reservedHalfKiloStock = resMap?.halfKilo ?? 0;
+        return {
+          ...c,
+          reservedStock,
+          reservedHalfKiloStock,
+          availableStock: Math.max(0, Number((c.stockQuantity - reservedStock).toFixed(2))),
+          availableHalfKiloStock: Math.max(0, Number((c.halfKiloStock - reservedHalfKiloStock).toFixed(2))),
+        };
+      });
+    res.json(isStaffViewer ? fallbackMapped : fallbackMapped.map(toPublicCategory));
   } catch (error) {
     next(error);
   }
@@ -1041,6 +1145,10 @@ router.post("/categories", requirePermission("inventory"), async (req, res, next
         return;
       } catch (err) {
         console.error("Create category DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
       }
     }
 
@@ -1068,6 +1176,10 @@ router.post("/categories", requirePermission("inventory"), async (req, res, next
 router.patch("/categories/:categoryId", requirePermission("inventory"), async (req, res, next) => {
   try {
     const categoryId = parseInt(String(req.params.categoryId), 10);
+    if (!Number.isInteger(categoryId) || categoryId <= 0) {
+      res.status(400).json({ error: "معرف الصنف غير صالح" });
+      return;
+    }
     const input = UpdateCategoryBody.parse(req.body);
 
     if (process.env.DATABASE_URL) {
@@ -1090,13 +1202,19 @@ router.patch("/categories/:categoryId", requirePermission("inventory"), async (r
           .where(eq(categoriesTable.id, categoryId))
           .returning();
 
-        if (updated) {
-          const activeReservations = await getActiveReservations(undefined, [categoryId]);
-          res.json(toCategory(updated, activeReservations.get(updated.id)));
+        if (!updated) {
+          res.status(404).json({ error: "الصنف غير موجود" });
           return;
         }
+        const activeReservations = await getActiveReservations(undefined, [categoryId]);
+        res.json(toCategory(updated, activeReservations.get(updated.id)));
+        return;
       } catch (err) {
         console.error("Update category DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
       }
     }
 
@@ -1115,6 +1233,10 @@ router.patch("/categories/:categoryId", requirePermission("inventory"), async (r
 router.delete("/categories/:categoryId", requirePermission("inventory"), async (req, res, next) => {
   try {
     const categoryId = parseInt(String(req.params.categoryId), 10);
+    if (!Number.isInteger(categoryId) || categoryId <= 0) {
+      res.status(400).json({ error: "معرف الصنف غير صالح" });
+      return;
+    }
     if (process.env.DATABASE_URL) {
       // Soft-delete by marking inactive to preserve order items foreign keys
       await db.update(categoriesTable).set({ isActive: false }).where(eq(categoriesTable.id, categoryId));
@@ -1142,9 +1264,10 @@ async function listOrderRecords(filters: {
   timeframe?: string;
   limit?: number;
   offset?: number;
+  maxLimit?: number;
 }) {
-  const limit = filters.limit ?? 100;
-  const offset = filters.offset ?? 0;
+  const limit = Math.min(Math.max(1, filters.limit ?? 100), filters.maxLimit ?? 200);
+  const offset = Math.max(0, filters.offset ?? 0);
 
   if (process.env.DATABASE_URL) {
     try {
@@ -1230,6 +1353,9 @@ async function listOrderRecords(filters: {
       }));
     } catch (err) {
       console.error("listOrderRecords DB error:", err);
+      if (!isMemoryFallbackAllowed()) {
+        throw err;
+      }
     }
   }
 
@@ -1258,22 +1384,44 @@ async function listOrderRecords(filters: {
 
 router.get("/orders", requirePermission(["orders", "inventory"]), async (req, res, next) => {
   try {
+    let parsedLimit: number | undefined;
+    if (req.query.limit !== undefined) {
+      const n = Number(req.query.limit);
+      if (!Number.isInteger(n) || n < 1) {
+        res.status(400).json({ error: "قيمة limit غير صالحة" });
+        return;
+      }
+      parsedLimit = Math.min(n, 200);
+    }
+    let parsedOffset: number | undefined;
+    if (req.query.offset !== undefined) {
+      const n = Number(req.query.offset);
+      if (!Number.isInteger(n) || n < 0) {
+        res.status(400).json({ error: "قيمة offset غير صالحة" });
+        return;
+      }
+      parsedOffset = n;
+    }
     const rawSearch = typeof req.query.search === "string" ? sanitizeTextInput(req.query.search, 100) : undefined;
     const rawDate = typeof req.query.date === "string" ? sanitizeTextInput(req.query.date, 32) : undefined;
     const rawDeliveryMethod =
       req.query.deliveryMethod === "delivery" || req.query.deliveryMethod === "pickup"
         ? req.query.deliveryMethod
         : undefined;
-    const orders = await listOrderRecords({
-      status: typeof req.query.status === "string" ? req.query.status : undefined,
-      deliveryMethod: rawDeliveryMethod,
-      date: rawDate || undefined,
-      search: rawSearch || undefined,
-      timeframe: typeof req.query.timeframe === "string" ? req.query.timeframe : undefined,
-      limit: req.query.limit ? parseInt(String(req.query.limit), 10) : undefined,
-      offset: req.query.offset ? parseInt(String(req.query.offset), 10) : undefined,
-    });
-    res.json(orders);
+    try {
+      const orders = await listOrderRecords({
+        status: typeof req.query.status === "string" ? req.query.status : undefined,
+        deliveryMethod: rawDeliveryMethod,
+        date: rawDate || undefined,
+        search: rawSearch || undefined,
+        timeframe: typeof req.query.timeframe === "string" ? req.query.timeframe : undefined,
+        limit: parsedLimit,
+        offset: parsedOffset,
+      });
+      res.json(orders);
+    } catch {
+      sendDbUnavailable(res);
+    }
   } catch (error) {
     next(error);
   }
@@ -1289,12 +1437,6 @@ export interface CustomerSummary {
   customerType: "direct" | "other";
   directOrdersCount: number;
   otherOrdersCount: number;
-}
-
-function toAsciiDigits(input: string): string {
-  return input
-    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
 }
 
 export function normalizeWhatsAppNumber(rawPhone: string): string {
@@ -1406,6 +1548,11 @@ function aggregateCustomerOrders(
 // GET /customers - unique customer directory for WhatsApp broadcasts (including direct POS & online customers)
 router.get("/customers", requirePermission(["orders", "analytics"]), async (req, res, next) => {
   try {
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 500;
+    const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : 500;
+    const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
+    const offset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+
     if (process.env.DATABASE_URL) {
       try {
         await ensureDatabaseSchema();
@@ -1420,17 +1567,22 @@ router.get("/customers", requirePermission(["orders", "analytics"]), async (req,
             createdAt: ordersTable.createdAt,
           })
           .from(ordersTable)
-          .orderBy(desc(ordersTable.createdAt));
+          .orderBy(desc(ordersTable.createdAt))
+          .limit(5000);
 
-        res.json(aggregateCustomerOrders(rows));
+        res.json(aggregateCustomerOrders(rows).slice(offset, offset + limit));
         return;
       } catch (err) {
-        console.error("GET /customers DB error, falling back to memory:", err);
+        console.error("GET /customers DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
       }
     }
 
     // In-memory fallback
-    res.json(aggregateCustomerOrders(fallbackOrders));
+    res.json(aggregateCustomerOrders(fallbackOrders).slice(offset, offset + limit));
   } catch (error) {
     next(error);
   }
@@ -1465,17 +1617,17 @@ router.post("/orders", async (req, res, next) => {
         }
       }
 
-      const botCheck = await verifyPublicFormSubmission(req);
+      const botCheck = await verifyPublicFormSubmission(req, { expectedAction: "order" });
       if (!botCheck.ok) {
         res.status(botCheck.status).json({ error: botCheck.error, code: botCheck.code });
         return;
       }
-    }
 
-    // Fallback sliding limit safeguard (preserved for local/staff tests)
-    if (!checkRateLimit(orderRateLimits, ip, 30, 10 * 60 * 1000)) {
-      res.status(429).json({ error: "تم إرسال عدد كبير من الطلبات. يرجى الانتظار بضع دقائق." });
-      return;
+      // Fallback sliding limit safeguard for public guest submissions
+      if (!checkRateLimit(orderRateLimits, ip, 30, 10 * 60 * 1000)) {
+        res.status(429).json({ error: "تم إرسال عدد كبير من الطلبات. يرجى الانتظار بضع دقائق." });
+        return;
+      }
     }
 
     const parsedInput = HardenedCreateOrderBody.parse(req.body);
@@ -1493,10 +1645,22 @@ router.post("/orders", async (req, res, next) => {
       return;
     }
 
+    const normalizedPhone = toAsciiDigits(sanitizeTextInput(parsedInput.phoneNumber, 32));
+    const effectiveCreatedBy =
+      isAuthenticatedStaff && parsedInput.createdBy === "admin" ? "admin" : "guest";
+    const isStaff = effectiveCreatedBy === "admin";
+
+    if (!isStaff && normalizedPhone.replace(/\D/g, "").length < 10) {
+      res.status(400).json({
+        error: "يرجى إدخال رقم موبايل صحيح مكون من 10 أرقام على الأقل",
+      });
+      return;
+    }
+
     const input = {
       ...parsedInput,
       customerName: sanitizeTextInput(parsedInput.customerName, 160),
-      phoneNumber: sanitizeTextInput(parsedInput.phoneNumber, 32),
+      phoneNumber: normalizedPhone,
       pickupTime: sanitizeTextInput(parsedInput.pickupTime, 32),
       deliveryMethod,
       deliveryAddress,
@@ -1505,9 +1669,6 @@ router.post("/orders", async (req, res, next) => {
           ? sanitizeTextInput(parsedInput.notes, 500, { allowNewlines: true })
           : undefined,
     };
-    const effectiveCreatedBy =
-      isAuthenticatedStaff && input.createdBy === "admin" ? "admin" : "guest";
-    const isStaff = effectiveCreatedBy === "admin";
 
     const initialStatus = isStaff && (input as any).status === "delivered" ? "delivered" : "pending";
     const isDirectDelivered = initialStatus === "delivered";
@@ -1536,33 +1697,29 @@ router.post("/orders", async (req, res, next) => {
           // Pre-fetch all categories to map IDs cleanly
           const allCategories = await tx.select().from(categoriesTable);
 
-          // Remap item category IDs if needed
+          // Validate catalog items (active status, unit compatibility, discrete integer qty)
+          const resolvedItems: Array<{ categoryId: number; quantity: number; effectiveUnit: "kilo" | "half_kilo" | "box" | "piece" }> = [];
           for (const item of input.items) {
-            let matched = allCategories.find((c) => c.id === item.categoryId);
-            if (!matched) {
-              const fbCat = fallbackCategories.find((fc) => fc.id === item.categoryId);
-              if (fbCat) {
-                const matchedByName = allCategories.find(
-                  (c) => c.name.trim().toLowerCase() === fbCat.name.trim().toLowerCase(),
-                );
-                if (matchedByName) {
-                  item.categoryId = matchedByName.id;
-                  matched = matchedByName;
-                }
-              }
-            }
-            if (!matched) {
+            const matched = allCategories.find((c) => c.id === item.categoryId);
+            if (!matched || !matched.isActive) {
               throw new InsufficientStockError(`الصنف غير متوفر (رقم: ${item.categoryId})`);
             }
 
-            // FIN-02: Prevent unit substitution
-            if (item.unit === "half_kilo" && matched.unit !== "kilo") {
+            const effectiveUnit = (item.unit ?? matched.unit) as "kilo" | "half_kilo" | "box" | "piece";
+            if (effectiveUnit === "half_kilo" && matched.unit !== "kilo") {
               throw new OrderValidationError(`الصنف ${matched.name} لا يدعم وحدة نصف كيلو`);
             }
+            if (effectiveUnit !== matched.unit && !(effectiveUnit === "half_kilo" && matched.unit === "kilo")) {
+              throw new OrderValidationError(`وحدة القياس المحددة لا تتوافق مع الصنف ${matched.name}`);
+            }
+            if ((effectiveUnit === "box" || effectiveUnit === "piece") && !Number.isInteger(item.quantity)) {
+              throw new OrderValidationError(`الكمية للصنف ${matched.name} يجب أن تكون عدداً صحيحاً`);
+            }
+            resolvedItems.push({ categoryId: item.categoryId, quantity: item.quantity, effectiveUnit });
           }
 
           // INV-01 & DB-05: Sort canonical category IDs ascending to prevent PostgreSQL 40P01 deadlocks
-          const canonicalCatIds = Array.from(new Set(input.items.map((i) => i.categoryId))).sort((a, b) => a - b);
+          const canonicalCatIds = Array.from(new Set(resolvedItems.map((i) => i.categoryId))).sort((a, b) => a - b);
 
           // Acquire row-level locks on categories in ascending order
           const lockedCategories = await tx
@@ -1580,9 +1737,8 @@ router.post("/orders", async (req, res, next) => {
           const regularQtyByCat = new Map<number, number>();
           const halfKiloQtyByCat = new Map<number, number>();
 
-          for (const item of input.items) {
-            const itemUnit = item.unit || "kilo";
-            if (itemUnit === "half_kilo") {
+          for (const item of resolvedItems) {
+            if (item.effectiveUnit === "half_kilo") {
               halfKiloQtyByCat.set(item.categoryId, (halfKiloQtyByCat.get(item.categoryId) || 0) + item.quantity);
             } else {
               regularQtyByCat.set(item.categoryId, (regularQtyByCat.get(item.categoryId) || 0) + item.quantity);
@@ -1615,9 +1771,9 @@ router.post("/orders", async (req, res, next) => {
           }
 
           // Calculate pricing with FIN-03 exact 2-decimal precision
-          const preparedItems = input.items.map((item) => {
+          const preparedItems = resolvedItems.map((item) => {
             const category = categoryMap.get(item.categoryId)!;
-            const itemUnit = item.unit || category.unit || "kilo";
+            const itemUnit = item.effectiveUnit;
             let unitPrice = numberValue(category.pricePerUnit);
             if (itemUnit === "half_kilo") {
               unitPrice =
@@ -1627,7 +1783,8 @@ router.post("/orders", async (req, res, next) => {
             }
             const subtotal = Number((item.quantity * unitPrice).toFixed(2));
             return {
-              ...item,
+              categoryId: item.categoryId,
+              quantity: item.quantity,
               unit: itemUnit,
               unitPrice,
               categoryName: category.name,
@@ -1661,33 +1818,47 @@ router.post("/orders", async (req, res, next) => {
                 : "unpaid"))
             : "unpaid";
 
-          const orderNumber = isPosOrder
-            ? await generateNextPosOrderNumber(tx)
-            : await generateUniqueOrderNumber(tx);
-
-          const [created] = await tx
-            .insert(ordersTable)
-            .values({
-              orderNumber,
-              customerName: input.customerName,
-              phoneNumber: input.phoneNumber,
-              pickupDate: toDateString(input.pickupDate),
-              pickupTime: input.pickupTime,
-              deliveryMethod: input.deliveryMethod,
-              deliveryAddress: input.deliveryAddress,
-              status: initialStatus,
-              notes: input.notes || null,
-              totalPrice: totalPrice.toFixed(2),
-              depositAmount: depositAmount.toFixed(2),
-              remainingBalance: remainingBalance.toFixed(2),
-              paymentMethod,
-              paymentStatus,
-              createdBy: effectiveCreatedBy,
-              deliveredByUserId,
-              deliveredAt: deliveredAtDate,
-              shiftId: deliveredShiftId,
-            })
-            .returning({ id: ordersTable.id });
+          let created: { id: number } | undefined;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const orderNumber = isPosOrder
+              ? await generateNextPosOrderNumber(tx)
+              : await generateUniqueOrderNumber(tx);
+            try {
+              const [inserted] = await tx
+                .insert(ordersTable)
+                .values({
+                  orderNumber,
+                  customerName: input.customerName,
+                  phoneNumber: input.phoneNumber,
+                  pickupDate: toDateString(input.pickupDate),
+                  pickupTime: input.pickupTime,
+                  deliveryMethod: input.deliveryMethod,
+                  deliveryAddress: input.deliveryAddress,
+                  status: initialStatus,
+                  notes: input.notes || null,
+                  totalPrice: totalPrice.toFixed(2),
+                  depositAmount: depositAmount.toFixed(2),
+                  remainingBalance: remainingBalance.toFixed(2),
+                  paymentMethod,
+                  paymentStatus,
+                  createdBy: effectiveCreatedBy,
+                  deliveredByUserId,
+                  deliveredAt: deliveredAtDate,
+                  shiftId: deliveredShiftId,
+                })
+                .returning({ id: ordersTable.id });
+              created = inserted;
+              break;
+            } catch (insertErr: any) {
+              if (insertErr?.code === "23505" && attempt < 2) {
+                continue;
+              }
+              throw insertErr;
+            }
+          }
+          if (!created) {
+            throw new Error("Failed to generate unique order number");
+          }
 
           // DB-02: Save historical snapshots of categoryName and unitPrice
           await tx.insert(orderItemsTable).values(
@@ -1737,29 +1908,46 @@ router.post("/orders", async (req, res, next) => {
           return;
         }
         console.error("Create order DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
       }
     }
 
-    // In-Memory Fallback Order Creation
+    // In-Memory Fallback Order Creation (tests / local memory-only dev)
     for (const item of input.items) {
       const cat = fallbackCategories.find((c) => c.id === item.categoryId);
-      if (item.unit === "half_kilo" && cat && cat.unit !== "kilo") {
+      if (!cat || !cat.isActive) {
+        res.status(409).json({ error: `الصنف غير متوفر (رقم: ${item.categoryId})` });
+        return;
+      }
+      const effectiveUnit = item.unit || cat.unit;
+      if (effectiveUnit === "half_kilo" && cat.unit !== "kilo") {
         res.status(409).json({ error: `الصنف ${cat.name} لا يدعم وحدة نصف كيلو` });
+        return;
+      }
+      if (effectiveUnit !== cat.unit && !(effectiveUnit === "half_kilo" && cat.unit === "kilo")) {
+        res.status(409).json({ error: `وحدة القياس المحددة لا تتوافق مع الصنف ${cat.name}` });
+        return;
+      }
+      if ((effectiveUnit === "box" || effectiveUnit === "piece") && !Number.isInteger(item.quantity)) {
+        res.status(409).json({ error: `الكمية للصنف ${cat.name} يجب أن تكون عدداً صحيحاً` });
         return;
       }
     }
 
     const memoryItems: FallbackOrderItem[] = input.items.map((item, idx) => {
-      const cat = fallbackCategories.find((c) => c.id === item.categoryId);
-      const itemUnit = item.unit || cat?.unit || "kilo";
-      let price = cat ? cat.pricePerUnit : 180;
+      const cat = fallbackCategories.find((c) => c.id === item.categoryId)!;
+      const itemUnit = item.unit || cat.unit;
+      let price = cat.pricePerUnit;
       if (itemUnit === "half_kilo") {
-        price = cat?.halfKiloPrice || Number((price / 2).toFixed(2));
+        price = cat.halfKiloPrice || Number((price / 2).toFixed(2));
       }
       return {
         id: idx + 1,
         categoryId: item.categoryId,
-        categoryName: cat?.name || "حلويات العيد",
+        categoryName: cat.name,
         unit: itemUnit,
         quantity: item.quantity,
         subtotal: Number((item.quantity * price).toFixed(2)),
@@ -1823,8 +2011,9 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
     }
 
     const query = TrackOrderQueryParams.parse(req.query);
-    const orderNum = query.orderNumber ? sanitizeTextInput(query.orderNumber, 32) : "";
-    const rawPhone = query.phone ? sanitizeTextInput(query.phone, 32) : "";
+    const rawOrderNum = query.orderNumber ? sanitizeTextInput(query.orderNumber, 32).replace(/^#+/, "") : "";
+    const orderNum = rawOrderNum ? toAsciiDigits(rawOrderNum).trim() : "";
+    const rawPhone = query.phone ? toAsciiDigits(sanitizeTextInput(query.phone, 32)) : "";
     const cleanPhone = rawPhone.replace(/\D/g, "");
 
     // Allow tracking by orderNumber OR phone (requires at least 10 digits for phone)
@@ -1835,7 +2024,14 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
       return;
     }
 
-    if (!orderNum && cleanPhone.length < 10) {
+    if (orderNum && !/^[A-Za-z0-9-]{3,32}$/.test(orderNum)) {
+      res.status(400).json({
+        error: "رقم الطلب غير صالح (يسمح بالأحرف والأرقام والشرطة فقط)",
+      });
+      return;
+    }
+
+    if (rawPhone && cleanPhone.length < 10) {
       res.status(400).json({
         error: "رقم الهاتف غير صالح للبحث (يجب أن يتكون من 10 أرقام على الأقل)",
       });
@@ -1846,10 +2042,11 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
       try {
         const conditions = [];
         if (orderNum) {
+          const safeOrderPrefix = escapeLikePattern(orderNum);
           conditions.push(
             or(
               sql`LOWER(${ordersTable.orderNumber}) = LOWER(${orderNum})`,
-              ilike(ordersTable.orderNumber, `${orderNum}-%`),
+              ilike(ordersTable.orderNumber, `${safeOrderPrefix}-%`),
             ),
           );
         }
@@ -1865,7 +2062,7 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
         const matchingOrders = await db
           .select()
           .from(ordersTable)
-          .where(or(...conditions))
+          .where(conditions.length > 1 ? and(...conditions) : conditions[0])
           .orderBy(desc(ordersTable.createdAt))
           .limit(10);
 
@@ -1885,7 +2082,7 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
             itemsByOrderId.set(it.orderId, list);
           }
 
-          // IDOR-02: Mask customer PII and omit internal notes
+          // IDOR-02: Mask customer PII and omit raw delivery addresses & internal notes
           res.json(
             matchingOrders.map((order) => ({
               id: order.id,
@@ -1895,10 +2092,7 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
               pickupDate: order.pickupDate,
               pickupTime: order.pickupTime,
               deliveryMethod: (order.deliveryMethod === "delivery" ? "delivery" : "pickup") as "pickup" | "delivery",
-              deliveryAddress:
-                order.deliveryMethod === "delivery"
-                  ? maskDeliveryAddress(order.deliveryAddress)
-                  : null,
+              deliveryAddress: null,
               status: order.status,
               notes: "",
               totalPrice: numberValue(order.totalPrice),
@@ -1918,27 +2112,48 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
         return;
       } catch (err) {
         console.error("GET /orders/track DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
       }
     }
 
     // In-memory fallback
-    const matched = fallbackOrders.filter((o) => {
-      if (orderNum && (o.orderNumber.toLowerCase() === orderNum.toLowerCase() || o.orderNumber.toLowerCase().startsWith(`${orderNum.toLowerCase()}-`))) return true;
-      if (cleanPhone.length >= 10 && (o.phoneNumber === rawPhone || o.phoneNumber.replace(/\D/g, "") === cleanPhone)) return true;
-      return false;
-    });
+    const matched = fallbackOrders
+      .filter((o) => {
+        const orderMatch =
+          !orderNum ||
+          o.orderNumber.toLowerCase() === orderNum.toLowerCase() ||
+          o.orderNumber.toLowerCase().startsWith(`${orderNum.toLowerCase()}-`);
+        const storedDigits = toAsciiDigits(o.phoneNumber).replace(/\D/g, "");
+        const phoneMatch =
+          !rawPhone ||
+          (cleanPhone.length >= 10 && (o.phoneNumber === rawPhone || storedDigits === cleanPhone));
+        return orderMatch && phoneMatch;
+      })
+      .slice(0, 10);
 
     res.json(
       matched.map((order) => ({
-        ...order,
+        id: order.id,
+        orderNumber: order.orderNumber,
         customerName: maskCustomerName(order.customerName),
         phoneNumber: maskPhoneNumber(order.phoneNumber),
+        pickupDate: order.pickupDate,
+        pickupTime: order.pickupTime,
         deliveryMethod: (order.deliveryMethod === "delivery" ? "delivery" : "pickup") as "pickup" | "delivery",
-        deliveryAddress:
-          order.deliveryMethod === "delivery"
-            ? maskDeliveryAddress(order.deliveryAddress)
-            : null,
+        deliveryAddress: null,
+        status: order.status,
         notes: "",
+        totalPrice: order.totalPrice,
+        depositAmount: order.depositAmount,
+        remainingBalance: order.remainingBalance,
+        paymentMethod: order.paymentMethod,
+        paymentStatus: order.paymentStatus,
+        createdBy: order.createdBy,
+        createdAt: order.createdAt,
+        items: order.items,
       })),
     );
   } catch (error) {
@@ -1946,16 +2161,67 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
   }
 });
 
-// INJ-02: Hardened CSV Export
+// INJ-02 & PERF: Hardened CSV Export using SQL Cairo day boundaries without joining order_items
 router.get("/orders/export", requirePermission("orders"), async (req, res, next) => {
   try {
     const { range } = ExportOrdersQueryParams.parse(req.query);
-    const start = new Date();
-    if (range === "day") start.setHours(0, 0, 0, 0);
-    else start.setDate(start.getDate() - 6);
+    const todayCairo = getLocalTodayString();
+    const startCairoDate = (() => {
+      if (range === "day") return todayCairo;
+      const [y, m, d] = todayCairo.split("-").map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d - 6, 12, 0, 0));
+      return toDateString(dt);
+    })();
 
-    const orders = await listOrderRecords({ limit: 5000 });
-    const filtered = orders.filter((order) => new Date(order.createdAt) >= start);
+    let filtered: Array<{
+      orderNumber: string;
+      customerName: string;
+      phoneNumber: string;
+      deliveryMethod: string;
+      deliveryAddress?: string | null;
+      pickupDate: string;
+      pickupTime: string;
+      status: string;
+      totalPrice: number | string;
+      depositAmount: number | string;
+      remainingBalance: number | string;
+      paymentMethod: string;
+      paymentStatus: string;
+    }> = [];
+
+    if (process.env.DATABASE_URL) {
+      try {
+        filtered = await db
+          .select({
+            orderNumber: ordersTable.orderNumber,
+            customerName: ordersTable.customerName,
+            phoneNumber: ordersTable.phoneNumber,
+            deliveryMethod: ordersTable.deliveryMethod,
+            deliveryAddress: ordersTable.deliveryAddress,
+            pickupDate: ordersTable.pickupDate,
+            pickupTime: ordersTable.pickupTime,
+            status: ordersTable.status,
+            totalPrice: ordersTable.totalPrice,
+            depositAmount: ordersTable.depositAmount,
+            remainingBalance: ordersTable.remainingBalance,
+            paymentMethod: ordersTable.paymentMethod,
+            paymentStatus: ordersTable.paymentStatus,
+          })
+          .from(ordersTable)
+          .where(sql`(${ordersTable.createdAt} AT TIME ZONE 'Africa/Cairo')::date >= ${startCairoDate}::date`)
+          .orderBy(desc(ordersTable.createdAt))
+          .limit(5000);
+      } catch (err) {
+        console.error("GET /orders/export DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
+        filtered = fallbackOrders.filter((order) => toDateString(order.createdAt) >= startCairoDate).slice(0, 5000);
+      }
+    } else {
+      filtered = fallbackOrders.filter((order) => toDateString(order.createdAt) >= startCairoDate).slice(0, 5000);
+    }
 
     const lines = [
       ["رقم الطلب", "الاسم", "الموبايل", "طريقة الاستلام", "عنوان التوصيل", "الموعد", "الحالة", "الإجمالي", "العربون", "المتبقي", "طريقة الدفع", "حالة الدفع"].join(","),
@@ -2268,12 +2534,16 @@ router.get("/orders/:orderId", requirePermission("orders"), async (req, res, nex
       res.status(400).json({ error: "رقم الطلب غير صالح" });
       return;
     }
-    const [order] = await listOrderRecords({ id: orderId, limit: 1 });
-    if (!order) {
-      res.status(404).json({ error: "الطلب غير موجود" });
-      return;
+    try {
+      const [order] = await listOrderRecords({ id: orderId, limit: 1 });
+      if (!order) {
+        res.status(404).json({ error: "الطلب غير موجود" });
+        return;
+      }
+      res.json(order);
+    } catch {
+      sendDbUnavailable(res);
     }
-    res.json(order);
   } catch (error) {
     next(error);
   }
@@ -2402,39 +2672,49 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
                 : [];
 
             const lockedCatMap = new Map(lockedCats.map((c) => [c.id, c]));
-
-            // INV-03: Verify physical stock before decrementing
+            const regularQtyByCat = new Map<number, number>();
+            const halfKiloQtyByCat = new Map<number, number>();
             for (const item of items) {
-              const cat = lockedCatMap.get(item.categoryId);
-              if (!cat) continue;
               const qty = numberValue(item.quantity);
               if (item.unit === "half_kilo") {
-                if (numberValue(cat.halfKiloStock) < qty) {
-                  throw new InsufficientStockError(`المخزون الفعلي لنصف كيلو ${cat.name} غير كافٍ لإتمام التسليم`);
-                }
+                halfKiloQtyByCat.set(item.categoryId, (halfKiloQtyByCat.get(item.categoryId) || 0) + qty);
               } else {
-                if (numberValue(cat.stockQuantity) < qty) {
-                  throw new InsufficientStockError(`المخزون الفعلي من ${cat.name} غير كافٍ لإتمام التسليم`);
-                }
+                regularQtyByCat.set(item.categoryId, (regularQtyByCat.get(item.categoryId) || 0) + qty);
               }
             }
 
-            for (const item of items) {
-              const qty = numberValue(item.quantity);
-              if (item.unit === "half_kilo") {
+            // INV-03: Verify aggregated physical stock before decrementing
+            for (const catId of catIds) {
+              const cat = lockedCatMap.get(catId);
+              if (!cat) continue;
+              const reqHalf = halfKiloQtyByCat.get(catId) || 0;
+              const reqReg = regularQtyByCat.get(catId) || 0;
+              if (reqHalf > 0 && numberValue(cat.halfKiloStock) < reqHalf) {
+                throw new InsufficientStockError(`المخزون الفعلي لنصف كيلو ${cat.name} غير كافٍ لإتمام التسليم`);
+              }
+              if (reqReg > 0 && numberValue(cat.stockQuantity) < reqReg) {
+                throw new InsufficientStockError(`المخزون الفعلي من ${cat.name} غير كافٍ لإتمام التسليم`);
+              }
+            }
+
+            for (const catId of catIds) {
+              const reqHalf = halfKiloQtyByCat.get(catId) || 0;
+              const reqReg = regularQtyByCat.get(catId) || 0;
+              if (reqHalf > 0) {
                 await tx
                   .update(categoriesTable)
                   .set({
-                    halfKiloStock: sql`(${categoriesTable.halfKiloStock}::numeric - ${qty})::numeric(10,2)`,
+                    halfKiloStock: sql`(${categoriesTable.halfKiloStock}::numeric - ${reqHalf})::numeric(10,2)`,
                   })
-                  .where(eq(categoriesTable.id, item.categoryId));
-              } else {
+                  .where(eq(categoriesTable.id, catId));
+              }
+              if (reqReg > 0) {
                 await tx
                   .update(categoriesTable)
                   .set({
-                    stockQuantity: sql`(${categoriesTable.stockQuantity}::numeric - ${qty})::numeric(10,2)`,
+                    stockQuantity: sql`(${categoriesTable.stockQuantity}::numeric - ${reqReg})::numeric(10,2)`,
                   })
-                  .where(eq(categoriesTable.id, item.categoryId));
+                  .where(eq(categoriesTable.id, catId));
               }
             }
           } else if (existingOrder.status === "delivered" && input.status !== undefined && input.status !== "delivered") {
@@ -2450,22 +2730,45 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
               .from(orderItemsTable)
               .where(eq(orderItemsTable.orderId, orderId));
 
+            const revertCatIds = Array.from(new Set(items.map((i) => i.categoryId))).sort((a, b) => a - b);
+            if (revertCatIds.length > 0) {
+              await tx
+                .select({ id: categoriesTable.id })
+                .from(categoriesTable)
+                .where(inArray(categoriesTable.id, revertCatIds))
+                .orderBy(asc(categoriesTable.id))
+                .for("update");
+            }
+
+            const revertRegByCat = new Map<number, number>();
+            const revertHalfByCat = new Map<number, number>();
             for (const item of items) {
               const qty = numberValue(item.quantity);
               if (item.unit === "half_kilo") {
-                await tx
-                  .update(categoriesTable)
-                  .set({
-                    halfKiloStock: sql`(${categoriesTable.halfKiloStock}::numeric + ${qty})::numeric(10,2)`,
-                  })
-                  .where(eq(categoriesTable.id, item.categoryId));
+                revertHalfByCat.set(item.categoryId, (revertHalfByCat.get(item.categoryId) || 0) + qty);
               } else {
+                revertRegByCat.set(item.categoryId, (revertRegByCat.get(item.categoryId) || 0) + qty);
+              }
+            }
+
+            for (const catId of revertCatIds) {
+              const incHalf = revertHalfByCat.get(catId) || 0;
+              const incReg = revertRegByCat.get(catId) || 0;
+              if (incHalf > 0) {
                 await tx
                   .update(categoriesTable)
                   .set({
-                    stockQuantity: sql`(${categoriesTable.stockQuantity}::numeric + ${qty})::numeric(10,2)`,
+                    halfKiloStock: sql`(${categoriesTable.halfKiloStock}::numeric + ${incHalf})::numeric(10,2)`,
                   })
-                  .where(eq(categoriesTable.id, item.categoryId));
+                  .where(eq(categoriesTable.id, catId));
+              }
+              if (incReg > 0) {
+                await tx
+                  .update(categoriesTable)
+                  .set({
+                    stockQuantity: sql`(${categoriesTable.stockQuantity}::numeric + ${incReg})::numeric(10,2)`,
+                  })
+                  .where(eq(categoriesTable.id, catId));
               }
             }
           } else if (

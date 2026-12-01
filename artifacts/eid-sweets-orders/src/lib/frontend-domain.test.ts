@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import { getHijriDateInfo, formatDualDate, getUpcomingEidMilestones } from "./hijri";
 import { playOrderChime, unlockAudioContext } from "./audio";
 import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from "./format";
+import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from "./cart";
+import { getWhatsAppLink } from "./whatsapp";
 import { copy } from "../locales";
 import {
   normalizeWhatsAppNumber,
@@ -215,5 +217,69 @@ describe("Currency, Date & Orders Query Formatting", () => {
       timeframe: "today",
     });
     expect(parseOrdersQueryParams("?status=invalid&timeframe=bad&orderId=-5")).toEqual({});
+  });
+});
+
+describe("Cart Sanitization, Half-Kilo Parity, Hijri Boundaries & WhatsApp", () => {
+  it("sanitizes corrupted localStorage cart payloads and rejects invalid quantities/units", () => {
+    expect(sanitizeCart(null)).toEqual({});
+    expect(sanitizeCart(["1:kilo"])).toEqual({});
+    expect(
+      sanitizeCart({
+        "1:kilo": 2,
+        "2:half_kilo": 1,
+        "3:box": 1.5, // discrete box rejects fractional quantity
+        "4:piece": 1001, // exceeds 1000 max
+        "5:kilo": NaN,
+        "6:kilo": Infinity,
+        "7:invalid_unit": 2,
+        "abc:kilo": 1,
+        "8:kilo": -3,
+      }),
+    ).toEqual({
+      "1:kilo": 2,
+      "2:half_kilo": 1,
+    });
+  });
+
+  it("matches backend 2-decimal half-kilo price rounding on odd prices", () => {
+    expect(getHalfKiloPrice({ pricePerUnit: 175, halfKiloPrice: null })).toBe(87.5);
+    expect(getHalfKiloPrice({ pricePerUnit: 175, halfKiloPrice: 95 })).toBe(95);
+    expect(normalizeDigitsToAscii("٠١٠١٢٣٤٥٦٧٨")).toBe("01012345678");
+  });
+
+  it("omits past Eid Eve milestone when base date is already 1st Day of Eid", () => {
+    // 2026-03-20 is 1 Shawwal 1447 in umalqura calendar (verified with sightingOffset=0)
+    const eidDay1Milestones = getUpcomingEidMilestones("2026-03-20", 0);
+    const hasPastMilestone = eidDay1Milestones.some((m) => m.isoDate < "2026-03-20");
+    expect(hasPastMilestone).toBe(false);
+    expect(eidDay1Milestones[0]?.id).toBe("eid-day-1");
+  });
+
+  it("generates delivery-aware WhatsApp links and strips 00 international prefix", () => {
+    const link = getWhatsAppLink({
+      id: 10,
+      orderNumber: "83921",
+      customerName: "أمينة",
+      phoneNumber: "00201098765432",
+      pickupDate: "2026-04-15" as any,
+      pickupTime: "14:00",
+      deliveryMethod: "delivery",
+      deliveryAddress: "مدينة نصر - عباس العقاد",
+      status: "ready",
+      notes: null,
+      totalPrice: 350,
+      depositAmount: 0,
+      remainingBalance: 350,
+      paymentMethod: "cash",
+      paymentStatus: "unpaid",
+      createdBy: "guest",
+      createdAt: "2026-04-14T10:00:00Z" as any,
+      items: [],
+    });
+    expect(link.startsWith("https://wa.me/201098765432?text=")).toBe(true);
+    const decoded = decodeURIComponent(link);
+    expect(decoded).toContain("للتوصيل");
+    expect(decoded).not.toContain("من الفرع");
   });
 });

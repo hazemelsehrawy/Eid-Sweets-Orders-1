@@ -23,9 +23,12 @@ export const pool = new Pool({
   connectionString:
     rawUrl || "postgresql://postgres:postgres@localhost:5432/eid_sweets",
   connectionTimeoutMillis: 10000,
+  statement_timeout: 15000,
   max: process.env.VERCEL ? 1 : 10,
   idleTimeoutMillis: 10000,
-  ssl: isLocalhost ? false : { rejectUnauthorized: false },
+  ssl: isLocalhost
+    ? false
+    : { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false" },
 });
 
 pool.on("error", (err) => {

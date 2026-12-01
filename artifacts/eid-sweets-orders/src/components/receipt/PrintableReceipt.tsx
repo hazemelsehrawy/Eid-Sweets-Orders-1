@@ -63,14 +63,21 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
   }, []);
 
   useEffect(() => {
-    const trackUrl = `${window.location.origin}/track?orderNumber=${encodeURIComponent(order.orderNumber)}`;
+    let active = true;
+    const base = (import.meta.env.BASE_URL || '/').replace(/\/$/, '');
+    const trackUrl = `${window.location.origin}${base}/track?orderNumber=${encodeURIComponent(order.orderNumber)}`;
     QRCode.toDataURL(trackUrl, {
       width: 140,
       margin: 1,
       color: { dark: '#000000', light: '#ffffff' },
     })
-      .then(setQrDataUrl)
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [order.orderNumber]);
 
   const deposit = order.depositAmount ?? 0;
@@ -127,7 +134,14 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
         <div className="receipt-customer-row">
           <span>{isDelivery ? 'موعد التوصيل:' : 'موعد الاستلام:'}</span>
           <strong dir="rtl" className="text-right">
-            {formatDualDate(order.pickupDate, 'ar')} — {order.pickupTime}
+            {formatDualDate(order.pickupDate, 'ar')} —{' '}
+            {(() => {
+              const parts = String(order.pickupTime || '').split(':');
+              const h = parseInt(parts[0], 10);
+              if (isNaN(h)) return order.pickupTime;
+              const h12 = h % 12 === 0 ? 12 : h % 12;
+              return `${String(h12).padStart(2, '0')}:${parts[1] || '00'} ${h >= 12 ? 'م' : 'ص'}`;
+            })()}
           </strong>
         </div>
         {isDelivery && order.deliveryAddress && (
@@ -176,7 +190,7 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
           <strong>{money.format(deposit)}</strong>
         </div>
         <div className="receipt-customer-row">
-          <span>المتبقي للاستلام:</span>
+          <span>{isDelivery ? 'المتبقي عند التوصيل:' : 'المتبقي للاستلام:'}</span>
           <strong>{money.format(remaining)}</strong>
         </div>
         <div className="receipt-customer-row">
@@ -188,6 +202,11 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
           <strong>{paymentStatusText}</strong>
         </div>
       </div>
+      {isDelivery && (
+        <p className="receipt-note" data-testid="printable-delivery-fee-notice">
+          <strong>رسوم التوصيل:</strong> الدفع عند الاستلام — يتم تأكيد مصاريف التوصيل هاتفياً أو تُدفع للمندوب عند التسليم.
+        </p>
+      )}
       {order.notes && (
         <p className="receipt-note">
           <strong>ملاحظات:</strong> {order.notes}

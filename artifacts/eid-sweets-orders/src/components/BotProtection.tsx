@@ -9,6 +9,7 @@ declare global {
         options: {
           sitekey: string;
           language?: string;
+          action?: string;
           theme?: 'light' | 'dark' | 'auto';
           callback?: (token: string) => void;
           'expired-callback'?: () => void;
@@ -52,7 +53,14 @@ function loadTurnstileScript(): Promise<void> {
         return;
       }
       existing.addEventListener('load', () => resolve(), { once: true });
-      existing.addEventListener('error', () => reject(new Error('Failed to load Turnstile')), { once: true });
+      existing.addEventListener(
+        'error',
+        () => {
+          existing.remove();
+          reject(new Error('Failed to load Turnstile'));
+        },
+        { once: true },
+      );
       return;
     }
 
@@ -61,7 +69,10 @@ function loadTurnstileScript(): Promise<void> {
     script.async = true;
     script.defer = true;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error('Failed to load Turnstile'));
+    script.onerror = () => {
+      script.remove();
+      reject(new Error('Failed to load Turnstile'));
+    };
     document.head.appendChild(script);
   }).catch((err) => {
     turnstileScriptPromise = null;
@@ -101,7 +112,19 @@ export function useFormBotProtection(enabled: boolean = true) {
     void fetchToken();
   }, [enabled, fetchToken]);
 
-  const refreshProtection = useCallback(() => {
+  const refreshProtection = useCallback(
+    (refreshFormToken: boolean = false) => {
+      setTurnstileToken('');
+      setResetSignal((c) => c + 1);
+      if (refreshFormToken || !formToken) {
+        void fetchToken();
+      }
+    },
+    [fetchToken, formToken],
+  );
+
+  const resetAll = useCallback(() => {
+    setHoneypot('');
     setTurnstileToken('');
     setResetSignal((c) => c + 1);
     void fetchToken();
@@ -125,13 +148,14 @@ export function useFormBotProtection(enabled: boolean = true) {
     turnstileReady: !turnstileSiteKey || Boolean(turnstileToken),
     resetSignal,
     refreshProtection,
+    resetAll,
     getPayloadFields,
   };
 }
 
 /**
- * CSS-hidden honeypot input (not type="hidden", tabindex="-1", autocomplete="off").
- * Real users never see or focus it; automated form-fillers populate it and get rejected.
+ * CSS-hidden honeypot input (not type="hidden", tabindex="-1", autocomplete="new-password").
+ * Uses a non-contact field name so browser autofill never silently populates it.
  */
 export function HoneypotField({
   value,
@@ -156,13 +180,13 @@ export function HoneypotField({
         pointerEvents: 'none',
       }}
     >
-      <label htmlFor={fieldId || 'hp-website-field'}>Website</label>
+      <label htmlFor={fieldId || 'hp-ref-code-field'}>Ref</label>
       <input
-        id={fieldId || 'hp-website-field'}
+        id={fieldId || 'hp-ref-code-field'}
         type="text"
-        name="website"
+        name="hp_ref_code"
         tabIndex={-1}
-        autoComplete="off"
+        autoComplete="new-password"
         value={value}
         onChange={(e) => onChange(e.target.value)}
       />
@@ -172,11 +196,12 @@ export function HoneypotField({
 
 /**
  * Renders the Cloudflare Turnstile widget explicitly when NEXT_PUBLIC_TURNSTILE_SITE_KEY
- * is configured. Renders nothing (zero layout impact) when not configured.
+ * is configured. Surfaces an actionable retry UI if the script fails to load or is blocked.
  */
 export function TurnstileWidget({
   siteKey,
   language,
+  action,
   resetSignal,
   onVerify,
   onExpire,
@@ -184,6 +209,7 @@ export function TurnstileWidget({
 }: {
   siteKey: string;
   language: Language;
+  action?: string;
   resetSignal?: number;
   onVerify: (token: string) => void;
   onExpire?: () => void;
@@ -193,6 +219,8 @@ export function TurnstileWidget({
   const widgetIdRef = useRef<string | null>(null);
   const onVerifyRef = useRef(onVerify);
   const onExpireRef = useRef(onExpire);
+  const [loadError, setLoadError] = useState<boolean>(false);
+  const [retryCount, setRetryCount] = useState<number>(0);
 
   onVerifyRef.current = onVerify;
   onExpireRef.current = onExpire;
@@ -200,6 +228,7 @@ export function TurnstileWidget({
   useEffect(() => {
     if (!siteKey) return;
     let cancelled = false;
+    setLoadError(false);
 
     void loadTurnstileScript()
       .then(() => {
@@ -213,23 +242,32 @@ export function TurnstileWidget({
         widgetIdRef.current = window.turnstile.render(containerRef.current, {
           sitekey: siteKey,
           language: language === 'ar' ? 'ar' : 'en',
+          ...(action ? { action } : {}),
           theme: 'auto',
-          callback: (token: string) => onVerifyRef.current(token),
+          callback: (token: string) => {
+            setLoadError(false);
+            onVerifyRef.current(token);
+          },
           'expired-callback': () => {
             onVerifyRef.current('');
             onExpireRef.current?.();
           },
           'error-callback': () => {
             onVerifyRef.current('');
+            setLoadError(true);
           },
         });
       })
       .catch(() => {
-        // Turnstile script blocked or unreachable; server handles fallback
+        if (!cancelled) {
+          onVerifyRef.current('');
+          setLoadError(true);
+        }
       });
 
     return () => {
       cancelled = true;
+      onVerifyRef.current('');
       if (widgetIdRef.current && window.turnstile) {
         try {
           window.turnstile.remove(widgetIdRef.current);
@@ -237,7 +275,7 @@ export function TurnstileWidget({
         widgetIdRef.current = null;
       }
     };
-  }, [siteKey, language]);
+  }, [siteKey, language, action, retryCount]);
 
   useEffect(() => {
     if (!siteKey || !resetSignal || !widgetIdRef.current || !window.turnstile) return;
@@ -250,10 +288,30 @@ export function TurnstileWidget({
 
   return (
     <div
-      className={`flex justify-center py-1 ${className}`}
+      className={`flex flex-col items-center gap-2 py-1 ${className}`}
       data-testid="turnstile-widget-container"
     >
       <div ref={containerRef} />
+      {loadError && (
+        <div
+          role="alert"
+          className="flex flex-col items-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-center text-[11px]"
+        >
+          <span>
+            {language === 'ar'
+              ? 'تعذر تحميل التحقق الأمني. إذا كنت تستخدم مانع إعلانات يرجى السماح بالتحقق ثم المحاولة.'
+              : 'Could not load security verification. Please allow Cloudflare Turnstile and retry.'}
+          </span>
+          <button
+            type="button"
+            data-testid="button-retry-turnstile"
+            onClick={() => setRetryCount((c) => c + 1)}
+            className="rounded-lg bg-[hsl(38_74%_63%)] px-3 py-1 text-[11px] font-bold text-[hsl(164_31%_18%)] hover:brightness-95"
+          >
+            {language === 'ar' ? 'إعادة التحقق' : 'Retry check'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

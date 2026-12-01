@@ -45,6 +45,8 @@ export const categoriesTable = pgTable(
   },
   (table) => [
     index("categories_is_active_idx").on(table.isActive),
+    check("categories_stock_quantity_check", sql`${table.stockQuantity} >= 0`),
+    check("categories_half_kilo_stock_check", sql`${table.halfKiloStock} >= 0`),
   ],
 );
 
@@ -160,6 +162,7 @@ export const usersTable = pgTable(
     status: userStatusEnum("status").notNull().default("pending"),
     staffAccess: boolean("staff_access").notNull().default(false),
     permissions: jsonb("permissions").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+    tokenVersion: integer("token_version").notNull().default(1),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
