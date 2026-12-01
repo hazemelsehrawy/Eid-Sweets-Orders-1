@@ -4,7 +4,7 @@ import {
   staffShiftsTable,
   usersTable,
 } from "@workspace/db";
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { numberValue } from "./category.service";
 import { getLocalTodayString } from "./dashboard.service";
 import { ensureDatabaseSchema } from "./db-init.service";
@@ -192,6 +192,7 @@ function matchesTimeframeDate(
 
 async function computeLiveShiftMetrics(
   shiftId: number,
+  executor: Pick<typeof db, "select"> = db,
 ): Promise<{
   deliveredOrdersCount: number;
   deliveredRevenue: number;
@@ -203,10 +204,11 @@ async function computeLiveShiftMetrics(
 
   if (process.env.DATABASE_URL) {
     try {
-      const rows = await db
+      const rows = await executor
         .select({
-          totalPrice: ordersTable.totalPrice,
           paymentMethod: ordersTable.paymentMethod,
+          orderCount: sql<number>`count(*)::int`,
+          revenueSum: sql<string>`coalesce(sum(${ordersTable.totalPrice}::numeric), 0)`,
         })
         .from(ordersTable)
         .where(
@@ -214,13 +216,15 @@ async function computeLiveShiftMetrics(
             eq(ordersTable.shiftId, shiftId),
             eq(ordersTable.status, "delivered"),
           ),
-        );
+        )
+        .groupBy(ordersTable.paymentMethod);
 
       for (const row of rows) {
-        const price = numberValue(row.totalPrice);
-        count += 1;
-        revenue += price;
-        addToBreakdown(breakdown, row.paymentMethod, price);
+        const cnt = Number(row.orderCount) || 0;
+        const rev = numberValue(row.revenueSum);
+        count += cnt;
+        revenue += rev;
+        addToBreakdown(breakdown, row.paymentMethod, rev);
       }
 
       return {
@@ -248,6 +252,83 @@ async function computeLiveShiftMetrics(
     deliveredRevenue: roundMoney(revenue),
     paymentBreakdown: breakdown,
   };
+}
+
+async function computeLiveShiftMetricsBatch(
+  shiftIds: number[],
+): Promise<
+  Map<
+    number,
+    {
+      deliveredOrdersCount: number;
+      deliveredRevenue: number;
+      paymentBreakdown: ShiftPaymentBreakdown;
+    }
+  >
+> {
+  const result = new Map<
+    number,
+    {
+      deliveredOrdersCount: number;
+      deliveredRevenue: number;
+      paymentBreakdown: ShiftPaymentBreakdown;
+    }
+  >();
+  for (const id of shiftIds) {
+    result.set(id, {
+      deliveredOrdersCount: 0,
+      deliveredRevenue: 0,
+      paymentBreakdown: emptyBreakdown(),
+    });
+  }
+  if (shiftIds.length === 0) return result;
+
+  if (process.env.DATABASE_URL) {
+    try {
+      const rows = await db
+        .select({
+          shiftId: ordersTable.shiftId,
+          paymentMethod: ordersTable.paymentMethod,
+          orderCount: sql<number>`count(*)::int`,
+          revenueSum: sql<string>`coalesce(sum(${ordersTable.totalPrice}::numeric), 0)`,
+        })
+        .from(ordersTable)
+        .where(
+          and(
+            inArray(ordersTable.shiftId, shiftIds),
+            eq(ordersTable.status, "delivered"),
+          ),
+        )
+        .groupBy(ordersTable.shiftId, ordersTable.paymentMethod);
+
+      for (const row of rows) {
+        if (!row.shiftId) continue;
+        const entry = result.get(row.shiftId);
+        if (!entry) continue;
+        const cnt = Number(row.orderCount) || 0;
+        const rev = numberValue(row.revenueSum);
+        entry.deliveredOrdersCount += cnt;
+        entry.deliveredRevenue = roundMoney(entry.deliveredRevenue + rev);
+        addToBreakdown(entry.paymentBreakdown, row.paymentMethod, rev);
+      }
+      return result;
+    } catch (err) {
+      if (!(process.env.NODE_ENV === "test" || process.env.VITEST)) {
+        throw err;
+      }
+    }
+  }
+
+  const targetSet = new Set(shiftIds);
+  for (const order of fallbackOrders) {
+    if (order.shiftId && targetSet.has(order.shiftId) && order.status === "delivered") {
+      const entry = result.get(order.shiftId)!;
+      entry.deliveredOrdersCount += 1;
+      entry.deliveredRevenue = roundMoney(entry.deliveredRevenue + order.totalPrice);
+      addToBreakdown(entry.paymentBreakdown, order.paymentMethod, order.totalPrice);
+    }
+  }
+  return result;
 }
 
 function toClosedShiftSummary(
@@ -324,7 +405,7 @@ async function getUsersDirectoryMap(): Promise<Map<string, EmployeeProfileUser>>
           permissions: ((u.permissions || []) as StaffPermission[]),
         });
       }
-      if (map.size > 0) return map;
+      return map;
     } catch (err) {
       if (!(process.env.NODE_ENV === "test" || process.env.VITEST)) {
         throw err;
@@ -348,7 +429,10 @@ async function getUsersDirectoryMap(): Promise<Map<string, EmployeeProfileUser>>
   return map;
 }
 
-export async function getActiveShiftRecord(userId: string): Promise<{
+export async function getActiveShiftRecord(
+  userId: string,
+  executor: Pick<typeof db, "select"> = db,
+): Promise<{
   id: number;
   userId: string;
   shiftDate: string;
@@ -359,7 +443,7 @@ export async function getActiveShiftRecord(userId: string): Promise<{
   if (process.env.DATABASE_URL) {
     try {
       await ensureDatabaseSchema();
-      const [active] = await db
+      const [active] = await executor
         .select({
           id: staffShiftsTable.id,
           userId: staffShiftsTable.userId,
@@ -464,7 +548,10 @@ export async function startShiftForUser(
         paymentBreakdown: emptyBreakdown(),
         notes: null,
       };
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === "23505" || err?.cause?.code === "23505") {
+        throw new ShiftConflictError("لديك وردية نشطة بالفعل");
+      }
       if (!(process.env.NODE_ENV === "test" || process.env.VITEST)) {
         throw err;
       }
@@ -509,41 +596,74 @@ export async function endShiftForUser(
   notes?: string,
 ): Promise<StaffShiftSummary> {
   const normalizedUserId = String(userId);
-  const active = await getActiveShiftRecord(normalizedUserId);
-  if (!active) {
-    throw new ShiftNotFoundError("لا توجد وردية نشطة لإنهائها");
-  }
-
-  const metrics = await computeLiveShiftMetrics(active.id);
   const cleanNotes = notes?.trim() ? notes.trim() : null;
   const endedAtDate = new Date();
 
   if (process.env.DATABASE_URL) {
     try {
-      const [closed] = await db
-        .update(staffShiftsTable)
-        .set({
-          endedAt: endedAtDate,
-          status: "closed",
-          deliveredOrdersCount: metrics.deliveredOrdersCount,
-          deliveredRevenue: metrics.deliveredRevenue.toFixed(2),
-          cashTotal: metrics.paymentBreakdown.cash.toFixed(2),
-          instapayTotal: metrics.paymentBreakdown.instapay.toFixed(2),
-          vodafoneCashTotal: metrics.paymentBreakdown.vodafone_cash.toFixed(2),
-          cardTotal: metrics.paymentBreakdown.card.toFixed(2),
-          notes: cleanNotes,
-        })
-        .where(eq(staffShiftsTable.id, active.id))
-        .returning();
+      await ensureDatabaseSchema();
+      return await db.transaction(async (tx) => {
+        const [activeRow] = await tx
+          .select({ id: staffShiftsTable.id })
+          .from(staffShiftsTable)
+          .where(
+            and(
+              eq(staffShiftsTable.userId, normalizedUserId),
+              eq(staffShiftsTable.status, "active"),
+            ),
+          )
+          .orderBy(desc(staffShiftsTable.startedAt))
+          .limit(1)
+          .for("update");
 
-      return toClosedShiftSummary(closed);
+        if (!activeRow) {
+          throw new ShiftNotFoundError("لا توجد وردية نشطة لإنهائها");
+        }
+
+        const metrics = await computeLiveShiftMetrics(activeRow.id, tx);
+        const [closed] = await tx
+          .update(staffShiftsTable)
+          .set({
+            endedAt: endedAtDate,
+            status: "closed",
+            deliveredOrdersCount: metrics.deliveredOrdersCount,
+            deliveredRevenue: metrics.deliveredRevenue.toFixed(2),
+            cashTotal: metrics.paymentBreakdown.cash.toFixed(2),
+            instapayTotal: metrics.paymentBreakdown.instapay.toFixed(2),
+            vodafoneCashTotal: metrics.paymentBreakdown.vodafone_cash.toFixed(2),
+            cardTotal: metrics.paymentBreakdown.card.toFixed(2),
+            notes: cleanNotes,
+          })
+          .where(
+            and(
+              eq(staffShiftsTable.id, activeRow.id),
+              eq(staffShiftsTable.status, "active"),
+            ),
+          )
+          .returning();
+
+        if (!closed) {
+          throw new ShiftNotFoundError("لا توجد وردية نشطة لإنهائها");
+        }
+
+        return toClosedShiftSummary(closed);
+      });
     } catch (err) {
+      if (err instanceof ShiftNotFoundError) {
+        throw err;
+      }
       if (!(process.env.NODE_ENV === "test" || process.env.VITEST)) {
         throw err;
       }
     }
   }
 
+  const active = await getActiveShiftRecord(normalizedUserId);
+  if (!active) {
+    throw new ShiftNotFoundError("لا توجد وردية نشطة لإنهائها");
+  }
+
+  const metrics = await computeLiveShiftMetrics(active.id);
   const memShift = fallbackShifts.find((s) => s.id === active.id);
   if (!memShift) {
     throw new ShiftNotFoundError("لا توجد وردية نشطة لإنهائها");
@@ -621,6 +741,10 @@ export async function getTodayShiftsOverview(): Promise<ShiftsOverviewResponse> 
 
   const activeShifts: StaffShiftSummary[] = [];
   const closedShifts: StaffShiftSummary[] = [];
+  const activeShiftIds = rawShifts
+    .filter((s) => s.status === "active")
+    .map((s) => s.id);
+  const liveMetricsMap = await computeLiveShiftMetricsBatch(activeShiftIds);
 
   for (const shift of rawShifts) {
     const userInfo = usersMap.get(String(shift.userId));
@@ -637,7 +761,11 @@ export async function getTodayShiftsOverview(): Promise<ShiftsOverviewResponse> 
         };
 
     if (shift.status === "active") {
-      const live = await computeLiveShiftMetrics(shift.id);
+      const live = liveMetricsMap.get(shift.id) || {
+        deliveredOrdersCount: 0,
+        deliveredRevenue: 0,
+        paymentBreakdown: emptyBreakdown(),
+      };
       activeShifts.push({
         id: shift.id,
         userId: String(shift.userId),
@@ -705,11 +833,23 @@ export async function getEmployeeRevenueProfile(
   if (process.env.DATABASE_URL) {
     try {
       await ensureDatabaseSchema();
+      const shiftConditions = [eq(staffShiftsTable.userId, normalizedUserId)];
+      if (dateFilter) {
+        shiftConditions.push(eq(staffShiftsTable.shiftDate, dateFilter));
+      } else if (timeframe === "today") {
+        shiftConditions.push(eq(staffShiftsTable.shiftDate, todayStr));
+      } else if (timeframe === "week") {
+        shiftConditions.push(gte(staffShiftsTable.shiftDate, shiftIsoDate(todayStr, -6)));
+      } else if (timeframe === "month") {
+        shiftConditions.push(gte(staffShiftsTable.shiftDate, `${todayStr.slice(0, 7)}-01`));
+      }
+
       const dbShifts = await db
         .select()
         .from(staffShiftsTable)
-        .where(eq(staffShiftsTable.userId, normalizedUserId))
-        .orderBy(desc(staffShiftsTable.startedAt));
+        .where(and(...shiftConditions))
+        .orderBy(desc(staffShiftsTable.startedAt))
+        .limit(500);
 
       userShifts = dbShifts.map((r) => ({
         id: r.id,
@@ -728,6 +868,22 @@ export async function getEmployeeRevenueProfile(
         createdAt: r.createdAt.toISOString(),
       }));
 
+      const offShiftConditions = [
+        eq(ordersTable.deliveredByUserId, normalizedUserId),
+        eq(ordersTable.status, "delivered"),
+        isNull(ordersTable.shiftId),
+      ];
+      const offDateExpr = sql`COALESCE((${ordersTable.deliveredAt} AT TIME ZONE 'Africa/Cairo')::date, ${ordersTable.pickupDate}, (${ordersTable.createdAt} AT TIME ZONE 'Africa/Cairo')::date)`;
+      if (dateFilter) {
+        offShiftConditions.push(sql`${offDateExpr} = ${dateFilter}::date`);
+      } else if (timeframe === "today") {
+        offShiftConditions.push(sql`${offDateExpr} = ${todayStr}::date`);
+      } else if (timeframe === "week") {
+        offShiftConditions.push(sql`${offDateExpr} >= ${shiftIsoDate(todayStr, -6)}::date`);
+      } else if (timeframe === "month") {
+        offShiftConditions.push(sql`${offDateExpr} >= ${`${todayStr.slice(0, 7)}-01`}::date`);
+      }
+
       const dbOffShift = await db
         .select({
           deliveredAt: ordersTable.deliveredAt,
@@ -737,13 +893,9 @@ export async function getEmployeeRevenueProfile(
           paymentMethod: ordersTable.paymentMethod,
         })
         .from(ordersTable)
-        .where(
-          and(
-            eq(ordersTable.deliveredByUserId, normalizedUserId),
-            eq(ordersTable.status, "delivered"),
-            isNull(ordersTable.shiftId),
-          ),
-        );
+        .where(and(...offShiftConditions))
+        .orderBy(desc(ordersTable.deliveredAt))
+        .limit(1000);
 
       offShiftDeliveredOrders = dbOffShift.map((o) => ({
         orderDate: toDateString(o.deliveredAt || o.pickupDate || o.createdAt),
@@ -948,41 +1100,53 @@ export async function forceEndShiftById(
   if (process.env.DATABASE_URL) {
     try {
       await ensureDatabaseSchema();
-      const [existing] = await db
-        .select()
-        .from(staffShiftsTable)
-        .where(eq(staffShiftsTable.id, shiftId))
-        .limit(1);
+      return await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(staffShiftsTable)
+          .where(eq(staffShiftsTable.id, shiftId))
+          .limit(1)
+          .for("update");
 
-      if (!existing) {
-        throw new ShiftNotFoundError("الوردية غير موجودة");
-      }
-      if (existing.status !== "active") {
-        throw new ShiftConflictError("هذه الوردية مغلقة بالفعل");
-      }
+        if (!existing) {
+          throw new ShiftNotFoundError("الوردية غير موجودة");
+        }
+        if (existing.status !== "active") {
+          throw new ShiftConflictError("هذه الوردية مغلقة بالفعل");
+        }
 
-      const metrics = await computeLiveShiftMetrics(shiftId);
-      const [closed] = await db
-        .update(staffShiftsTable)
-        .set({
-          endedAt: endedAtDate,
-          status: "closed",
-          deliveredOrdersCount: metrics.deliveredOrdersCount,
-          deliveredRevenue: metrics.deliveredRevenue.toFixed(2),
-          cashTotal: metrics.paymentBreakdown.cash.toFixed(2),
-          instapayTotal: metrics.paymentBreakdown.instapay.toFixed(2),
-          vodafoneCashTotal: metrics.paymentBreakdown.vodafone_cash.toFixed(2),
-          cardTotal: metrics.paymentBreakdown.card.toFixed(2),
-          notes: cleanNotes,
-        })
-        .where(eq(staffShiftsTable.id, shiftId))
-        .returning();
+        const metrics = await computeLiveShiftMetrics(shiftId, tx);
+        const [closed] = await tx
+          .update(staffShiftsTable)
+          .set({
+            endedAt: endedAtDate,
+            status: "closed",
+            deliveredOrdersCount: metrics.deliveredOrdersCount,
+            deliveredRevenue: metrics.deliveredRevenue.toFixed(2),
+            cashTotal: metrics.paymentBreakdown.cash.toFixed(2),
+            instapayTotal: metrics.paymentBreakdown.instapay.toFixed(2),
+            vodafoneCashTotal: metrics.paymentBreakdown.vodafone_cash.toFixed(2),
+            cardTotal: metrics.paymentBreakdown.card.toFixed(2),
+            notes: cleanNotes,
+          })
+          .where(
+            and(
+              eq(staffShiftsTable.id, shiftId),
+              eq(staffShiftsTable.status, "active"),
+            ),
+          )
+          .returning();
 
-      const uInfo = usersMap.get(String(closed.userId));
-      return toClosedShiftSummary(
-        closed,
-        uInfo ? { fullName: uInfo.fullName, username: uInfo.username, role: uInfo.role } : undefined,
-      );
+        if (!closed) {
+          throw new ShiftConflictError("هذه الوردية مغلقة بالفعل");
+        }
+
+        const uInfo = usersMap.get(String(closed.userId));
+        return toClosedShiftSummary(
+          closed,
+          uInfo ? { fullName: uInfo.fullName, username: uInfo.username, role: uInfo.role } : undefined,
+        );
+      });
     } catch (err) {
       if (err instanceof ShiftNotFoundError || err instanceof ShiftConflictError) {
         throw err;

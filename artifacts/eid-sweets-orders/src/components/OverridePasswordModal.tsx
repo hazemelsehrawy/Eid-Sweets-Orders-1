@@ -119,6 +119,8 @@ export function OverridePasswordPromptModal({
   const [password, setPassword] = useState('');
   const [reason, setReason] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!isOpen) {
@@ -129,23 +131,33 @@ export function OverridePasswordPromptModal({
     const timer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 60);
+    return () => window.clearTimeout(timer);
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !isSubmitting) {
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [isOpen, isSubmitting, onClose]);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, isSubmitting]);
+
+  useEffect(() => {
+    if (errorMessage) {
+      setPassword('');
+    }
+  }, [errorMessage]);
 
   if (!isOpen || typeof document === 'undefined') return null;
 
+  const isRateLimited = errorCode === 'OVERRIDE_RATE_LIMITED';
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!password.trim() || isSubmitting) return;
+    if (!password.trim() || isSubmitting || isRateLimited) return;
     onConfirm(password.trim(), reason.trim());
   };
 
@@ -201,6 +213,8 @@ export function OverridePasswordPromptModal({
               ref={inputRef}
               type="password"
               required
+              autoComplete="new-password"
+              maxLength={64}
               data-testid="input-override-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -243,6 +257,13 @@ export function OverridePasswordPromptModal({
                       : 'Ask the Shop Owner to configure this password in Team Settings first.'}
                   </p>
                 )}
+                {isRateLimited && (
+                  <p className="text-[11px] font-normal opacity-90">
+                    {language === 'ar'
+                      ? 'تم حظر المحاولات مؤقتاً لحماية الطلبات المستلمة. انتظر دقيقة وأعد فتح النافذة.'
+                      : 'Temporarily locked after too many failed attempts. Wait a minute and reopen to retry.'}
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -259,7 +280,7 @@ export function OverridePasswordPromptModal({
             <button
               type="submit"
               data-testid="button-confirm-override"
-              disabled={isSubmitting || !password.trim()}
+              disabled={isSubmitting || isRateLimited || !password.trim()}
               className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-primary py-2.5 text-xs font-bold text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
               {isSubmitting ? <Loader2 size={14} className="animate-spin" /> : <Unlock size={14} />}
@@ -376,12 +397,12 @@ export function OverridePasswordSettingsCard({
     e.preventDefault();
     setFeedback(null);
     const trimmed = newPassword.trim();
-    if (trimmed.length < 4) {
+    if (trimmed.length < 6) {
       setFeedback({
         type: 'error',
         text: language === 'ar'
-          ? 'يجب أن تكون كلمة المرور 4 أحرف أو أرقام على الأقل.'
-          : 'Password/PIN must be at least 4 characters.',
+          ? 'يجب أن تكون كلمة المرور 6 أحرف أو أرقام على الأقل.'
+          : 'Password/PIN must be at least 6 characters.',
       });
       return;
     }

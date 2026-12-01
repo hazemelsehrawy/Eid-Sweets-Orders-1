@@ -11,6 +11,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
   varchar,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
@@ -75,6 +76,9 @@ export const staffShiftsTable = pgTable(
     index("staff_shifts_user_id_idx").on(table.userId),
     index("staff_shifts_shift_date_idx").on(table.shiftDate),
     index("staff_shifts_user_status_idx").on(table.userId, table.status),
+    uniqueIndex("staff_shifts_one_active_per_user_idx")
+      .on(table.userId)
+      .where(sql`${table.status} = 'active'`),
   ],
 );
 

@@ -327,6 +327,9 @@ export async function getAuthenticatedUser(
             if ((user.tokenVersion ?? 1) !== tokenVersion) {
               return null;
             }
+            if (user.role !== "owner" && (!user.staffAccess || user.status !== "approved")) {
+              return null;
+            }
             const permissions = (user.permissions as StaffPermission[]) || [];
             return {
               id: String(user.id),
@@ -344,7 +347,11 @@ export async function getAuthenticatedUser(
         } catch (err) {
           if (process.env.NODE_ENV === "test" || process.env.VITEST) {
             const found = fallbackUsers.find((u) => u.id === userId);
-            if (found && (found.tokenVersion ?? 1) === tokenVersion) {
+            if (
+              found &&
+              (found.tokenVersion ?? 1) === tokenVersion &&
+              (found.role === "owner" || (found.staffAccess && found.status === "approved"))
+            ) {
               return {
                 id: String(found.id),
                 publicMetadata: {
@@ -364,7 +371,11 @@ export async function getAuthenticatedUser(
         }
       } else {
         const found = fallbackUsers.find((u) => u.id === userId);
-        if (found && (found.tokenVersion ?? 1) === tokenVersion) {
+        if (
+          found &&
+          (found.tokenVersion ?? 1) === tokenVersion &&
+          (found.role === "owner" || (found.staffAccess && found.status === "approved"))
+        ) {
           return {
             id: String(found.id),
             publicMetadata: {
@@ -401,6 +412,7 @@ export function requirePermission(permission: StaffPermission | StaffPermission[
         res.status(401).json({ error: "تسجيل الدخول مطلوب" });
         return;
       }
+      (req as any).staffUser = user;
       if (isOwner(user)) {
         return next();
       }
@@ -425,6 +437,7 @@ export function requireOwner(): RequestHandler {
         res.status(401).json({ error: "تسجيل الدخول مطلوب" });
         return;
       }
+      (req as any).staffUser = user;
       if (!isOwner(user)) {
         res.status(403).json({ error: "هذا الإجراء مخصص لمالك النظام فقط" });
         return;

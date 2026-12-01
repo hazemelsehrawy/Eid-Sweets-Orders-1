@@ -183,6 +183,7 @@ export async function ensureDatabaseSchema(): Promise<void> {
       CREATE INDEX IF NOT EXISTS staff_shifts_user_id_idx ON staff_shifts (user_id);
       CREATE INDEX IF NOT EXISTS staff_shifts_shift_date_idx ON staff_shifts (shift_date);
       CREATE INDEX IF NOT EXISTS staff_shifts_user_status_idx ON staff_shifts (user_id, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS staff_shifts_one_active_per_user_idx ON staff_shifts (user_id) WHERE status = 'active';
 
       DO $$ BEGIN
         IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'categories_stock_quantity_check') THEN

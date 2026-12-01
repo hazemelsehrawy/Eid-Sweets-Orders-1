@@ -12,6 +12,7 @@ export interface UnifiedAuthContextType {
   isLoaded: boolean;
   isSignedIn: boolean;
   signOut: (options?: { redirectUrl?: string }) => Promise<void>;
+  clearLocalSession?: () => void;
   signIn: (
     password?: string,
     username?: string,
@@ -24,6 +25,7 @@ export const UnifiedAuthContext = createContext<UnifiedAuthContextType>({
   isLoaded: true,
   isSignedIn: false,
   signOut: async () => {},
+  clearLocalSession: () => {},
   signIn: async () => ({ success: false }),
 });
 

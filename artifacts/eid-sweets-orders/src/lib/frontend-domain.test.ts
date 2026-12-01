@@ -3,6 +3,7 @@ import { getHijriDateInfo, formatDualDate, getUpcomingEidMilestones } from "./hi
 import { playOrderChime, unlockAudioContext } from "./audio";
 import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from "./format";
 import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from "./cart";
+import { aggregateKitchenItems, sanitizeCsvCell } from "./admin-helpers";
 import { getWhatsAppLink } from "./whatsapp";
 import { copy } from "../locales";
 import {
@@ -281,5 +282,39 @@ describe("Cart Sanitization, Half-Kilo Parity, Hijri Boundaries & WhatsApp", () 
     const decoded = decodeURIComponent(link);
     expect(decoded).toContain("للتوصيل");
     expect(decoded).not.toContain("من الفرع");
+  });
+
+  it("neutralizes CSV formula triggers and escapes double quotes", () => {
+    expect(sanitizeCsvCell("=CMD('calc')")).toBe(`"'=CMD('calc')"`);
+    expect(sanitizeCsvCell(" +SUM(A1)")).toBe(`"' +SUM(A1)"`);
+    expect(sanitizeCsvCell("-100")).toBe(`"'-100"`);
+    expect(sanitizeCsvCell("@eval")).toBe(`"'@eval"`);
+    expect(sanitizeCsvCell('كعك "ملبن"')).toBe('"كعك ""ملبن"""');
+  });
+
+  it("aggregates kitchen items separately by (category, unit) without merging kilo and half_kilo", () => {
+    const aggregated = aggregateKitchenItems([
+      {
+        id: 1,
+        items: [
+          { categoryId: 10, categoryName: "كعك ملبن", unit: "kilo", quantity: 2 },
+          { categoryId: 10, categoryName: "كعك ملبن", unit: "half_kilo", quantity: 1 },
+        ],
+      },
+      {
+        id: 2,
+        items: [
+          { categoryId: 10, categoryName: "كعك ملبن", unit: "half_kilo", quantity: 3 },
+        ],
+      },
+    ]);
+
+    expect(aggregated).toHaveLength(2);
+    const halfKiloRow = aggregated.find((r) => r.unit === "half_kilo");
+    const kiloRow = aggregated.find((r) => r.unit === "kilo");
+    expect(halfKiloRow?.totalQty).toBe(4);
+    expect(halfKiloRow?.orderCount).toBe(2);
+    expect(kiloRow?.totalQty).toBe(2);
+    expect(kiloRow?.orderCount).toBe(1);
   });
 });

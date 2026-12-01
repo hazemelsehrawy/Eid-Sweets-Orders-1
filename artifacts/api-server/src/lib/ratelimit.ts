@@ -213,7 +213,7 @@ export function applyRateLimitHeaders(res: Response, result: RateLimitResult): v
   }
 }
 
-function shouldEnforceInCurrentRequest(req: Request): boolean {
+export function shouldEnforceInCurrentRequest(req: Request): boolean {
   if (!isTestEnv()) return true;
   return req.headers["x-test-enforce-ratelimit"] === "1";
 }

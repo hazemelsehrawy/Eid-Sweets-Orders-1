@@ -85,6 +85,9 @@ export async function getAggregatedDashboardSummary() {
       };
     } catch (err) {
       console.error("getAggregatedDashboardSummary SQL error:", err);
+      if (!(process.env.NODE_ENV === "test" || process.env.VITEST)) {
+        throw err;
+      }
     }
   }
 

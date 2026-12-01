@@ -14,7 +14,7 @@ import {
   MAX_FORM_TOKEN_AGE_MS,
 } from "../lib/bot-protection";
 import { isBlockedApiUserAgent } from "../middlewares/security";
-import { ADMIN_INITIAL_PASSWORD, createSessionToken } from "../services/staff-auth.service";
+import { ADMIN_INITIAL_PASSWORD, createSessionToken, fallbackUsers, hashPassword } from "../services/staff-auth.service";
 
 describe("Security Hardening & Anti-Bot Suite", () => {
   beforeEach(() => {
@@ -439,5 +439,194 @@ describe("Security Hardening & Anti-Bot Suite", () => {
       .set("Origin", "https://fetohcookies.vercel.app");
     expect(legitRes.headers["access-control-allow-origin"]).toBe("https://fetohcookies.vercel.app");
     expect(ADMIN_INITIAL_PASSWORD.length).toBeGreaterThan(0);
+  });
+
+  it("immediately revokes disabled/rejected staff sessions and blocks change-password & permission bypass", async () => {
+    const ownerToken = createSessionToken(1);
+    const staffId = 710;
+    const idx = fallbackUsers.findIndex((u) => u.id === staffId);
+    if (idx >= 0) fallbackUsers.splice(idx, 1);
+
+    fallbackUsers.push({
+      id: staffId,
+      username: "revoke_test_staff",
+      fullName: "موظف موقوف",
+      email: "revoke@test.local",
+      passwordHash: hashPassword("StaffSecret123"),
+      role: "staff",
+      status: "approved",
+      staffAccess: true,
+      permissions: ["orders"],
+      tokenVersion: 1,
+    });
+
+    const activeToken = createSessionToken(staffId, undefined, 1);
+
+    // Confirm staff initially has access
+    const beforeAccess = await request(app)
+      .get("/staff/access")
+      .set("Cookie", `staff_session=${activeToken}`);
+    expect(beforeAccess.status).toBe(200);
+    expect(beforeAccess.body.staffAccess).toBe(true);
+
+    // Even if an owner PATCH tries { status: "rejected", staffAccess: true }, access is revoked & tokenVersion bumps
+    const revokeRes = await request(app)
+      .patch(`/staff/users/${staffId}`)
+      .set("x-staff-session", ownerToken)
+      .send({ status: "rejected", staffAccess: true });
+    expect(revokeRes.status).toBe(200);
+    expect(revokeRes.body.staffAccess).toBe(false);
+    expect(revokeRes.body.status).toBe("rejected");
+
+    const afterAccess = await request(app)
+      .get("/staff/access")
+      .set("Cookie", `staff_session=${activeToken}`);
+    expect(afterAccess.status).toBe(200);
+    expect(afterAccess.body.staffAccess).toBe(false);
+
+    const changePwdRes = await request(app)
+      .post("/staff/change-password")
+      .set("Cookie", `staff_session=${activeToken}`)
+      .send({ currentPassword: "StaffSecret123", newPassword: "NewSecret456" });
+    expect(changePwdRes.status).toBe(401);
+
+    const cleanupIdx = fallbackUsers.findIndex((u) => u.id === staffId);
+    if (cleanupIdx >= 0) fallbackUsers.splice(cleanupIdx, 1);
+  });
+
+  it("enforces order payment invariants and preserves override audit trail when notes are cleared", async () => {
+    const ownerToken = createSessionToken(1);
+    const staffId = 711;
+    const idx = fallbackUsers.findIndex((u) => u.id === staffId);
+    if (idx >= 0) fallbackUsers.splice(idx, 1);
+    fallbackUsers.push({
+      id: staffId,
+      username: "audit_cashier",
+      fullName: "كاشير التدقيق",
+      email: "audit@test.local",
+      passwordHash: hashPassword("StaffSecret123"),
+      role: "staff",
+      status: "approved",
+      staffAccess: true,
+      permissions: ["orders"],
+      tokenVersion: 1,
+    });
+    const staffToken = createSessionToken(staffId, undefined, 1);
+
+    await request(app)
+      .put("/staff/override-password")
+      .set("x-staff-session", ownerToken)
+      .send({ newPassword: "778899" });
+
+    const created = await request(app)
+      .post("/orders")
+      .set("x-staff-session", ownerToken)
+      .send({
+        customerName: "عميل الحسابات",
+        phoneNumber: "01012345678",
+        pickupDate: "2026-04-15",
+        pickupTime: "12:00",
+        createdBy: "admin",
+        status: "delivered",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(created.status).toBe(201);
+    expect(created.body.status).toBe("delivered");
+    const orderId = created.body.id;
+    const total = created.body.totalPrice;
+
+    // Staff tries to spoof remainingBalance: 0 with depositAmount: 100 and clear notes on delivered order
+    const spoofRes = await request(app)
+      .patch(`/orders/${orderId}`)
+      .set("x-staff-session", staffToken)
+      .send({
+        depositAmount: 100,
+        remainingBalance: 0,
+        paymentStatus: "paid",
+        notes: "",
+        overridePassword: "778899",
+        overrideReason: "مراجعة دفعة",
+      });
+    expect(spoofRes.status).toBe(200);
+    expect(spoofRes.body.depositAmount).toBe(100);
+    expect(spoofRes.body.remainingBalance).toBe(Number((total - 100).toFixed(2)));
+    expect(spoofRes.body.paymentStatus).toBe("partially_paid");
+    expect(spoofRes.body.notes).toContain("[تعديل بعد الاستلام بواسطة @audit_cashier");
+
+    // A follow-up edit trying to wipe notes: "" must preserve existing audit tag
+    const wipeRes = await request(app)
+      .patch(`/orders/${orderId}`)
+      .set("x-staff-session", staffToken)
+      .send({
+        notes: "",
+        overridePassword: "778899",
+        overrideReason: "محاولة مسح",
+      });
+    expect(wipeRes.status).toBe(200);
+    expect(wipeRes.body.notes).toContain("مراجعة دفعة");
+    expect(wipeRes.body.notes).toContain("محاولة مسح");
+
+    const cleanupIdx = fallbackUsers.findIndex((u) => u.id === staffId);
+    if (cleanupIdx >= 0) fallbackUsers.splice(cleanupIdx, 1);
+  });
+
+  it("validates category bounds, rejects unsafe imageUrl/empty PATCH, supports stockDelta, and sets logout cookie flags", async () => {
+    const ownerToken = createSessionToken(1);
+
+    const negHalfRes = await request(app)
+      .post("/categories")
+      .set("x-staff-session", ownerToken)
+      .send({
+        name: "صنف مرفوض",
+        unit: "kilo",
+        pricePerUnit: 200,
+        stockQuantity: 10,
+        halfKiloPrice: -50,
+      });
+    expect(negHalfRes.status).toBe(400);
+
+    const svgRes = await request(app)
+      .post("/categories")
+      .set("x-staff-session", ownerToken)
+      .send({
+        name: "صنف SVG",
+        unit: "kilo",
+        pricePerUnit: 200,
+        stockQuantity: 10,
+        imageUrl: "data:image/svg+xml,<svg></svg>",
+      });
+    expect(svgRes.status).toBe(400);
+
+    const emptyPatch = await request(app)
+      .patch("/categories/1")
+      .set("x-staff-session", ownerToken)
+      .send({});
+    expect(emptyPatch.status).toBe(400);
+
+    const listBefore = await request(app)
+      .get("/categories")
+      .set("x-staff-session", ownerToken);
+    const prevStock = listBefore.body[0].stockQuantity;
+
+    const deltaPatch = await request(app)
+      .patch(`/categories/${listBefore.body[0].id}`)
+      .set("x-staff-session", ownerToken)
+      .send({ stockDelta: 4 });
+    expect(deltaPatch.status).toBe(200);
+    expect(deltaPatch.body.stockQuantity).toBe(prevStock + 4);
+
+    // Revert delta
+    await request(app)
+      .patch(`/categories/${listBefore.body[0].id}`)
+      .set("x-staff-session", ownerToken)
+      .send({ stockDelta: -4 });
+
+    const logoutRes = await request(app).post("/staff/logout");
+    expect(logoutRes.status).toBe(200);
+    const setCookies = logoutRes.headers["set-cookie"] || [];
+    const cookieHeader = Array.isArray(setCookies) ? setCookies.join("; ") : String(setCookies);
+    expect(cookieHeader).toContain("staff_session=");
+    expect(cookieHeader).toContain("HttpOnly");
+    expect(cookieHeader).toContain("SameSite=Strict");
   });
 });

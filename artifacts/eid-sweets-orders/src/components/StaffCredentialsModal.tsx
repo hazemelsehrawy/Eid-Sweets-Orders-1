@@ -29,6 +29,8 @@ export function StaffCredentialsModal({
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!member) {
@@ -45,17 +47,21 @@ export function StaffCredentialsModal({
     const timer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 60);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [member?.userId]);
+
+  useEffect(() => {
+    if (!member) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !isSubmitting) {
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [member, isSubmitting, onClose]);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [Boolean(member), isSubmitting]);
 
   if (!member || typeof document === 'undefined') return null;
 
@@ -202,6 +208,8 @@ export function StaffCredentialsModal({
                 ref={inputRef}
                 type="text"
                 required
+                maxLength={64}
+                autoComplete="username"
                 autoCapitalize="none"
                 autoCorrect="off"
                 data-testid="input-edit-staff-username"
@@ -222,6 +230,8 @@ export function StaffCredentialsModal({
             </label>
             <input
               type="password"
+              maxLength={128}
+              autoComplete="new-password"
               data-testid="input-edit-staff-password"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
@@ -238,6 +248,8 @@ export function StaffCredentialsModal({
               <input
                 type="password"
                 required
+                maxLength={128}
+                autoComplete="new-password"
                 data-testid="input-edit-staff-confirm-password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}

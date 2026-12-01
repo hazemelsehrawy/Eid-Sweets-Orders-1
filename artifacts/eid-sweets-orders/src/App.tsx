@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tan
 import { playOrderChime } from '@/lib/audio';
 import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from '@/lib/format';
 import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from '@/lib/cart';
+import { aggregateKitchenItems, sanitizeCsvCell } from '@/lib/admin-helpers';
 import { getWhatsAppLink } from '@/lib/whatsapp';
 import { PrintableReceipt } from '@/components/receipt/PrintableReceipt';
 import { StaffPortalShareCard, STAFF_PORTAL_PATH } from '@/components/StaffPortalShareCard';
@@ -223,33 +224,79 @@ function getCategoryFallbackImage(name?: string): string {
   return 'https://images.unsplash.com/photo-1578985545062-69928b1d9587?auto=format&fit=crop&w=800&q=80';
 }
 
+function getTodayCairoIso(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function getCairoDateStr(dateVal: string | Date | undefined | null): string {
+  if (!dateVal) return '';
+  try {
+    const d = typeof dateVal === 'string' ? new Date(dateVal) : dateVal;
+    if (isNaN(d.getTime())) return String(dateVal).slice(0, 10);
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(d);
+  } catch {
+    return String(dateVal).slice(0, 10);
+  }
+}
+
+const SAFE_CLIENT_DATA_IMAGE_RE = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
+function isSafeClientImageUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('data:')) {
+    return trimmed.length <= 90_000 && SAFE_CLIENT_DATA_IMAGE_RE.test(trimmed);
+  }
+  if (trimmed.length > 2048) return false;
+  if (trimmed.startsWith('/')) return !trimmed.startsWith('//');
+  return /^https?:\/\//i.test(trimmed);
+}
+
 function compressImageFile(file: File, maxWidth = 800, quality = 0.85): Promise<string> {
+  if (file.type === 'image/svg+xml' || !file.type.startsWith('image/')) {
+    return Promise.reject(new Error('Unsupported image format'));
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (e) => {
       const img = new window.Image();
       img.onload = () => {
-        const canvas = document.createElement('canvas');
-        let width = img.width;
-        let height = img.height;
-        if (width > maxWidth || height > maxWidth) {
-          if (width > height) {
-            height = Math.round((height * maxWidth) / width);
-            width = maxWidth;
-          } else {
-            width = Math.round((width * maxWidth) / height);
-            height = maxWidth;
+        const MAX_DATA_URL_LEN = 75_000;
+        let targetWidth = maxWidth;
+        let currentQuality = quality;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          const canvas = document.createElement('canvas');
+          let width = img.width;
+          let height = img.height;
+          if (width > targetWidth || height > targetWidth) {
+            if (width > height) {
+              height = Math.round((height * targetWidth) / width);
+              width = targetWidth;
+            } else {
+              width = Math.round((width * targetWidth) / height);
+              height = targetWidth;
+            }
           }
+          canvas.width = Math.max(1, width);
+          canvas.height = Math.max(1, height);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas context unavailable'));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL('image/jpeg', currentQuality);
+          if (dataUrl.length <= MAX_DATA_URL_LEN) {
+            resolve(dataUrl);
+            return;
+          }
+          currentQuality = Math.max(0.45, currentQuality - 0.12);
+          targetWidth = Math.round(targetWidth * 0.8);
         }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(e.target?.result as string);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
+        reject(new Error('Image exceeds size limit even after compression'));
       };
       img.onerror = reject;
       img.src = e.target?.result as string;
@@ -461,13 +508,37 @@ function ChangePasswordDialog({ isOpen, onClose }: { isOpen: boolean; onClose: (
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
 
-  useEscapeKey(isOpen, onClose);
+  useEffect(() => {
+    if (!isOpen) {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setError('');
+      setSuccess(false);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEscapeKey(isOpen && !loading, onClose);
 
   if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     if (!newPassword || newPassword.length < 6) {
       setError(language === 'ar' ? 'كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل' : 'New password must be at least 6 characters');
       return;
@@ -492,12 +563,8 @@ function ChangePasswordDialog({ isOpen, onClose }: { isOpen: boolean; onClose: (
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         setSuccess(true);
-        setTimeout(() => {
+        closeTimerRef.current = window.setTimeout(() => {
           onClose();
-          setSuccess(false);
-          setCurrentPassword('');
-          setNewPassword('');
-          setConfirmPassword('');
         }, 1500);
       } else {
         setError(data.error || (language === 'ar' ? 'فشل تغيير كلمة المرور' : 'Failed to change password'));
@@ -514,7 +581,7 @@ function ChangePasswordDialog({ isOpen, onClose }: { isOpen: boolean; onClose: (
       role="dialog"
       aria-modal="true"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !loading) onClose();
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
     >
@@ -529,11 +596,17 @@ function ChangePasswordDialog({ isOpen, onClose }: { isOpen: boolean; onClose: (
                 {language === 'ar' ? 'تغيير كلمة المرور' : 'Change Password'}
               </h2>
               <p className="text-xs text-muted-foreground">
-                {language === 'ar' ? 'تحديث كلمة مرور المالك' : 'Update owner password'}
+                {language === 'ar' ? 'تحديث كلمة مرور الحساب' : 'Update account password'}
               </p>
             </div>
           </div>
-          <button onClick={onClose} className="rounded-xl border border-border p-2 text-muted-foreground hover:bg-muted" aria-label="إغلاق">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={onClose}
+            className="rounded-xl border border-border p-2 text-muted-foreground hover:bg-muted disabled:opacity-50"
+            aria-label={language === 'ar' ? 'إغلاق' : 'Close'}
+          >
             <X size={16} />
           </button>
         </div>
@@ -557,6 +630,8 @@ function ChangePasswordDialog({ isOpen, onClose }: { isOpen: boolean; onClose: (
               <input
                 type="password"
                 required
+                maxLength={128}
+                autoComplete="current-password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
                 placeholder="••••••"
@@ -570,6 +645,8 @@ function ChangePasswordDialog({ isOpen, onClose }: { isOpen: boolean; onClose: (
               <input
                 type="password"
                 required
+                maxLength={128}
+                autoComplete="new-password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 placeholder="••••••"
@@ -583,6 +660,8 @@ function ChangePasswordDialog({ isOpen, onClose }: { isOpen: boolean; onClose: (
               <input
                 type="password"
                 required
+                maxLength={128}
+                autoComplete="new-password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 placeholder="••••••"
@@ -593,8 +672,9 @@ function ChangePasswordDialog({ isOpen, onClose }: { isOpen: boolean; onClose: (
             <div className="flex gap-2 pt-2">
               <button
                 type="button"
+                disabled={loading}
                 onClick={onClose}
-                className="flex-1 rounded-xl border border-border py-2.5 text-xs font-bold text-muted-foreground hover:bg-muted"
+                className="flex-1 rounded-xl border border-border py-2.5 text-xs font-bold text-muted-foreground hover:bg-muted disabled:opacity-50"
               >
                 {language === 'ar' ? 'إلغاء' : 'Cancel'}
               </button>
@@ -629,7 +709,7 @@ function HijriSettingsDialog({ isOpen, onClose }: { isOpen: boolean; onClose: ()
 
   if (!isOpen) return null;
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayCairoIso();
   const previewDual = formatDualDate(todayIso, language, tempOffset);
 
   const handleSave = () => {
@@ -786,6 +866,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
   const [mobilePosTab, setMobilePosTab] = useState<'catalog' | 'ticket'>('catalog');
   const [lastCompletedOrder, setLastCompletedOrder] = useState<Order | null>(null);
   const [printingOrder, setPrintingOrder] = useState<Order | null>(null);
+  const [posError, setPosError] = useState('');
 
   // Close on Escape unless pending
   useEffect(() => {
@@ -799,6 +880,21 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose, createOrder.isPending]);
 
+  useEffect(() => {
+    if (!printingOrder) return;
+    const handleAfterPrint = () => {
+      setPrintingOrder(null);
+    };
+    window.addEventListener('afterprint', handleAfterPrint);
+    const timer = window.setTimeout(() => {
+      window.print();
+    }, 100);
+    return () => {
+      window.removeEventListener('afterprint', handleAfterPrint);
+      window.clearTimeout(timer);
+    };
+  }, [printingOrder]);
+
   // Reset completion state on fresh open
   useEffect(() => {
     if (isOpen) {
@@ -807,6 +903,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
       setPrintingOrder(null);
       setDeliveryMethod('pickup');
       setDeliveryAddress('');
+      setPosError('');
     }
   }, [isOpen]);
 
@@ -840,10 +937,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
       const [idStr, unit] = key.split(':') as [string, 'kilo' | 'half_kilo' | 'box' | 'piece'];
       const cat = activeCategories.find((c) => c.id === Number(idStr));
       if (!cat) continue;
-      const unitPrice =
-        unit === 'half_kilo'
-          ? (cat.halfKiloPrice && cat.halfKiloPrice > 0 ? cat.halfKiloPrice : Math.round(cat.pricePerUnit / 2))
-          : cat.pricePerUnit;
+      const unitPrice = unit === 'half_kilo' ? getHalfKiloPrice(cat) : cat.pricePerUnit;
       lines.push({
         categoryId: cat.id,
         category: cat,
@@ -865,8 +959,16 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
 
   const add = (id: number, unit: string, delta: number) => {
     const key = `${id}:${unit}`;
+    setPosError('');
+    const cat = activeCategories.find((c) => c.id === id);
+    const maxAvail = cat
+      ? unit === 'half_kilo'
+        ? (cat.availableHalfKiloStock ?? cat.halfKiloStock ?? 0)
+        : (cat.availableStock ?? cat.stockQuantity)
+      : Infinity;
     setCart((curr) => {
-      const next = Math.max(0, (curr[key] || 0) + delta);
+      const nextRaw = Math.max(0, (curr[key] || 0) + delta);
+      const next = delta > 0 ? Math.min(nextRaw, Math.max(0, maxAvail)) : nextRaw;
       if (next === 0) {
         const nextMap = { ...curr };
         delete nextMap[key];
@@ -887,22 +989,29 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
   const clearTicket = () => {
     setCart({});
     setReceivedCash('');
+    setPosError('');
   };
 
   const handleCheckout = async () => {
     if (cartLines.length === 0 || createOrder.isPending) return;
+    setPosError('');
     if (deliveryMethod === 'delivery' && deliveryAddress.trim().length < 5) {
-      alert(language === 'ar' ? 'يرجى إدخال عنوان التوصيل بالتفصيل (5 أحرف على الأقل).' : 'Please enter a detailed delivery address (at least 5 characters).');
+      setPosError(
+        language === 'ar'
+          ? 'يرجى إدخال عنوان التوصيل بالتفصيل (5 أحرف على الأقل).'
+          : 'Please enter a detailed delivery address (at least 5 characters).',
+      );
       return;
     }
     const finalPhone = customerPhone.trim() || '01000000000';
     const todayStr = getTodayCairo();
 
     try {
+      const roundedChangeDue = Number(changeDue.toFixed(2));
       const orderNotes = notes.trim()
         ? notes.trim()
         : paymentMethod === 'cash' && numReceived > totalPrice
-        ? `كاشير مباشر - مستلم: ${numReceived} ج - باقي: ${changeDue} ج`
+        ? `كاشير مباشر - مستلم: ${numReceived} ج - باقي: ${roundedChangeDue} ج`
         : 'طلب كاشير مباشر';
 
       const result = await createOrder.mutateAsync({
@@ -915,7 +1024,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
           deliveryAddress: deliveryMethod === 'delivery' ? deliveryAddress.trim() : null,
           paymentMethod,
           paymentStatus: 'paid',
-          depositAmount: totalPrice,
+          depositAmount: Number(totalPrice.toFixed(2)),
           createdBy: 'admin',
           status: 'delivered',
           notes: orderNotes,
@@ -945,11 +1054,15 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
       setReceivedCash('');
       setDeliveryMethod('pickup');
       setDeliveryAddress('');
-      setTimeout(() => {
-        window.print();
-      }, 100);
-    } catch {
-      alert(language === 'ar' ? 'تعذر إتمام الطلب الفوري. يرجى التحقق من توفر المخزون.' : 'Failed to complete quick order. Please check stock availability.');
+    } catch (err) {
+      setPosError(
+        extractCleanApiError(
+          err,
+          language === 'ar'
+            ? 'تعذر إتمام الطلب الفوري. يرجى التحقق من توفر المخزون.'
+            : 'Failed to complete quick order. Please check stock availability.',
+        ),
+      );
     }
   };
 
@@ -961,8 +1074,6 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     return unit;
   };
 
-  useEscapeKey(isOpen, onClose);
-
   if (!isOpen) return null;
 
   return (
@@ -970,7 +1081,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
       role="dialog"
       aria-modal="true"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !createOrder.isPending) onClose();
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-2 sm:p-4 backdrop-blur-sm overflow-hidden"
       dir={language === 'ar' ? 'rtl' : 'ltr'}
@@ -995,10 +1106,11 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
           </div>
           <button
             type="button"
+            disabled={createOrder.isPending}
             data-testid="button-close-pos-modal"
             onClick={onClose}
-            className="rounded-xl border border-border p-2 text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
-            aria-label="إغلاق"
+            className="rounded-xl border border-border p-2 text-muted-foreground hover:bg-muted hover:text-foreground transition-colors disabled:opacity-50"
+            aria-label={language === 'ar' ? 'إغلاق' : 'Close'}
           >
             <X size={18} />
           </button>
@@ -1093,9 +1205,12 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                   {filteredCategories.map((cat) => {
                     const isKilo = cat.unit === 'kilo';
-                    const isSoldOut = isKilo
-                      ? (cat.stockQuantity <= 0 && (!cat.halfKiloStock || cat.halfKiloStock <= 0))
-                      : cat.stockQuantity <= 0;
+                    const regAvail = cat.availableStock ?? cat.stockQuantity;
+                    const halfAvail = cat.availableHalfKiloStock ?? cat.halfKiloStock ?? 0;
+                    const kiloDisabled = regAvail <= 0 || (cart[`${cat.id}:kilo`] || 0) >= regAvail;
+                    const halfDisabled = halfAvail <= 0 || (cart[`${cat.id}:half_kilo`] || 0) >= halfAvail;
+                    const singleDisabled = regAvail <= 0 || (cart[`${cat.id}:${cat.unit}`] || 0) >= regAvail;
+                    const isSoldOut = isKilo ? (regAvail <= 0 && halfAvail <= 0) : regAvail <= 0;
 
                     return (
                       <div
@@ -1128,8 +1243,8 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                             </span>
                             <span className="text-[10px] text-muted-foreground font-medium">
                               {isKilo
-                                ? `${cat.stockQuantity} كجم`
-                                : `${cat.stockQuantity} ${getUnitBadge(cat.unit)}`}
+                                ? `${regAvail} ${t('kiloUnit')}`
+                                : `${regAvail} ${getUnitBadge(cat.unit)}`}
                             </span>
                           </div>
                         </div>
@@ -1139,9 +1254,10 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                           <div className="mt-2.5 grid grid-cols-2 gap-1.5">
                             <button
                               type="button"
+                              disabled={kiloDisabled}
                               data-testid={`pos-add-kilo-${cat.id}`}
                               onClick={() => add(cat.id, 'kilo', 1)}
-                              className="flex items-center justify-center gap-1 rounded-xl bg-primary/10 hover:bg-primary hover:text-primary-foreground py-1.5 text-[11px] font-bold text-primary transition-all active:scale-95"
+                              className="flex items-center justify-center gap-1 rounded-xl bg-primary/10 hover:bg-primary hover:text-primary-foreground py-1.5 text-[11px] font-bold text-primary transition-all active:scale-95 disabled:opacity-40 disabled:pointer-events-none"
                               title={t('quickAddKilo')}
                             >
                               <Plus size={12} />
@@ -1149,9 +1265,10 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                             </button>
                             <button
                               type="button"
+                              disabled={halfDisabled}
                               data-testid={`pos-add-half-kilo-${cat.id}`}
                               onClick={() => add(cat.id, 'half_kilo', 1)}
-                              className="flex items-center justify-center gap-1 rounded-xl bg-muted hover:bg-primary hover:text-primary-foreground py-1.5 text-[11px] font-bold text-foreground transition-all active:scale-95"
+                              className="flex items-center justify-center gap-1 rounded-xl bg-muted hover:bg-primary hover:text-primary-foreground py-1.5 text-[11px] font-bold text-foreground transition-all active:scale-95 disabled:opacity-40 disabled:pointer-events-none"
                               title={t('quickAddHalfKilo')}
                             >
                               <Plus size={12} />
@@ -1161,9 +1278,10 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                         ) : (
                           <button
                             type="button"
+                            disabled={singleDisabled}
                             data-testid={`pos-add-${cat.unit}-${cat.id}`}
                             onClick={() => add(cat.id, cat.unit, 1)}
-                            className="mt-2.5 flex items-center justify-center gap-1 rounded-xl bg-primary/10 hover:bg-primary hover:text-primary-foreground py-1.5 text-[11px] font-bold text-primary transition-all active:scale-95"
+                            className="mt-2.5 flex items-center justify-center gap-1 rounded-xl bg-primary/10 hover:bg-primary hover:text-primary-foreground py-1.5 text-[11px] font-bold text-primary transition-all active:scale-95 disabled:opacity-40 disabled:pointer-events-none"
                           >
                             <Plus size={12} />
                             <span>{cat.unit === 'box' ? t('quickAddBox') : t('quickAddPiece')}</span>
@@ -1225,7 +1343,6 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                     data-testid="pos-reprint-btn"
                     onClick={() => {
                       setPrintingOrder(lastCompletedOrder);
-                      setTimeout(() => window.print(), 100);
                     }}
                     className="inline-flex items-center gap-2 rounded-xl border border-border bg-muted px-4 py-2.5 text-xs font-bold text-foreground hover:bg-muted/80 transition-all"
                   >
@@ -1505,6 +1622,15 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                     </div>
                   )}
 
+                  {posError && (
+                    <div
+                      data-testid="pos-error-alert"
+                      className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-semibold text-destructive"
+                    >
+                      {posError}
+                    </div>
+                  )}
+
                   {/* Checkout & Print Button */}
                   <button
                     type="button"
@@ -1654,13 +1780,31 @@ function AdminShell({ children }: { children: ReactNode }) {
     };
   }, [accountMenuOpen, notificationsOpen]);
 
-  const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem('order_sound_enabled') !== 'false');
+  const [soundEnabled, setSoundEnabled] = useState(() => {
+    try {
+      return localStorage.getItem('order_sound_enabled') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const toggleSound = () => {
     const next = !soundEnabled;
     setSoundEnabled(next);
-    localStorage.setItem('order_sound_enabled', String(next));
+    try {
+      localStorage.setItem('order_sound_enabled', String(next));
+    } catch {}
     if (next) playOrderChime();
   };
+
+  useEffect(() => {
+    if (!activeShift && signOutConfirmOpen) {
+      setSignOutConfirmOpen(false);
+    }
+  }, [activeShift, signOutConfirmOpen]);
+
+  useEscapeKey(signOutConfirmOpen && Boolean(activeShift) && !signingOutWithShift, () => {
+    setSignOutConfirmOpen(false);
+  });
 
   const links = [
     { href: '/admin', label: t('overview'), icon: BarChart3, visible: hasPermission(access, 'analytics') },
@@ -4537,7 +4681,7 @@ function AdminOverview() {
     const activeOrRelevant = allOrders.filter((order) => {
       const isPending = order.status === 'pending';
       const isTodayPickup = order.pickupDate === todayStr;
-      const isTodayCreated = order.createdAt && String(order.createdAt).slice(0, 10) === todayStr;
+      const isTodayCreated = order.createdAt ? getCairoDateStr(order.createdAt) === todayStr : false;
       const isActive = ['accepted', 'preparing', 'ready'].includes(order.status);
       return isPending || isTodayPickup || isTodayCreated || isActive;
     });
@@ -4568,13 +4712,15 @@ function AdminOverview() {
           <h1 className="mt-1.5 font-display text-3xl sm:text-4xl md:text-5xl font-bold">{t('counterOverview')}</h1>
           <p className="mt-2 text-sm text-muted-foreground">{t('overviewDescription')}</p>
         </div>
-        <Link
-          href="/admin/orders"
-          data-testid="link-open-queue"
-          className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-bold text-foreground shadow-2xs hover:bg-muted transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-        >
-          {t('openQueue')} <ArrowRight size={16} className="rtl:rotate-180" />
-        </Link>
+        {hasPermission(access, 'orders') && (
+          <Link
+            href="/admin/orders"
+            data-testid="link-open-queue"
+            className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-bold text-foreground shadow-2xs hover:bg-muted transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+          >
+            {t('openQueue')} <ArrowRight size={16} className="rtl:rotate-180" />
+          </Link>
+        )}
       </div>
       <div className="mt-7 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard
@@ -4583,7 +4729,7 @@ function AdminOverview() {
           detail={t('newPickupRequests')}
           icon={Bell}
           tone={pendingCount > 0 ? 'gold' : 'green'}
-          href="/admin/orders?status=pending"
+          href={hasPermission(access, 'orders') ? '/admin/orders?status=pending' : undefined}
         />
         <MetricCard
           label={t('todaysPickups')}
@@ -4591,7 +4737,7 @@ function AdminOverview() {
           detail={t('allTimeSlots')}
           icon={CalendarDays}
           tone="blue"
-          href="/admin/orders?timeframe=today"
+          href={hasPermission(access, 'orders') ? '/admin/orders?timeframe=today' : undefined}
         />
         <MetricCard
           label={t('acceptedRevenue')}
@@ -4607,7 +4753,7 @@ function AdminOverview() {
           detail={t('worthChecking')}
           icon={Package}
           tone={lowStockCount > 0 ? 'rose' : 'green'}
-          href="/admin/categories"
+          href={hasPermission(access, 'inventory') ? '/admin/categories' : undefined}
         />
       </div>
       <div className="mt-8 grid gap-5 xl:grid-cols-[1.25fr_.75fr]">
@@ -5176,8 +5322,8 @@ function OrdersPage() {
           return true;
         }
         if (order.pickupDate) {
-          const pickupMs = new Date(order.pickupDate).getTime();
-          if (!isNaN(pickupMs) && pickupMs >= Date.now() - 7 * 86400000) {
+          const pickupMs = new Date(`${order.pickupDate}T12:00:00Z`).getTime();
+          if (!isNaN(pickupMs) && pickupMs >= Date.now() - 7 * 86400000 && pickupMs <= Date.now() + 7 * 86400000) {
             return true;
           }
         }
@@ -5189,8 +5335,8 @@ function OrdersPage() {
           return true;
         }
         if (order.pickupDate) {
-          const pickupMs = new Date(order.pickupDate).getTime();
-          if (!isNaN(pickupMs) && pickupMs >= Date.now() - 31 * 86400000) {
+          const pickupMs = new Date(`${order.pickupDate}T12:00:00Z`).getTime();
+          if (!isNaN(pickupMs) && pickupMs >= Date.now() - 31 * 86400000 && pickupMs <= Date.now() + 31 * 86400000) {
             return true;
           }
         }
@@ -5203,14 +5349,30 @@ function OrdersPage() {
     });
   }, [rawOrders, deliveryFilter, timeframe, customDate]);
 
+  const paramsKey = useMemo(() => JSON.stringify(params), [params]);
+  const lastParamsKeyRef = useRef<string>(paramsKey);
   const knownOrderIdsRef = useRef<Set<number>>(new Set());
   const initializedRef = useRef(false);
+
+  useEffect(() => {
+    if (lastParamsKeyRef.current !== paramsKey) {
+      lastParamsKeyRef.current = paramsKey;
+      initializedRef.current = false;
+      knownOrderIdsRef.current.clear();
+      setSelectedOrderIds(new Set());
+    }
+  }, [paramsKey]);
+
   useEffect(() => {
     if (Array.isArray(ordersQuery.data)) {
       const incomingIds = ordersQuery.data.map((o) => o.id);
       if (initializedRef.current) {
         const hasNew = incomingIds.some((id) => !knownOrderIdsRef.current.has(id));
-        if (hasNew && localStorage.getItem('order_sound_enabled') !== 'false') {
+        let soundOn = true;
+        try {
+          soundOn = localStorage.getItem('order_sound_enabled') !== 'false';
+        } catch {}
+        if (hasNew && soundOn) {
           playOrderChime();
         }
       }
@@ -5319,9 +5481,15 @@ function OrdersPage() {
 
   const executeBulkStatus = () => {
     if (!bulkTargetStatus || selectedOrderIds.size === 0) return;
-    const orderIds = Array.from(selectedOrderIds);
-    const ordersList = Array.isArray(ordersQuery.data) ? ordersQuery.data : [];
-    const ordersById = new Map(ordersList.map((o) => [o.id, o]));
+    const visibleIdSet = new Set(displayOrders.map((o) => o.id));
+    const orderIds = Array.from(selectedOrderIds).filter((id) => visibleIdSet.has(id));
+    if (orderIds.length === 0) {
+      setSelectedOrderIds(new Set());
+      setIsConfirmingBulk(false);
+      setBulkTargetStatus(null);
+      return;
+    }
+    const ordersById = new Map(displayOrders.map((o) => [o.id, o]));
     const deliveredCount = orderIds.filter((id) => ordersById.get(id)?.status === 'delivered').length;
     if (!isOwner && deliveredCount > 0) {
       setIsConfirmingBulk(false);
@@ -5624,7 +5792,7 @@ function OrdersPage() {
           <span>{t('pickup')}</span>
           <span>{t('status')}</span>
           <span>{language === 'ar' ? 'السداد والعربون' : 'Payment & Deposit'}</span>
-          <span className="text-right">{t('total')}</span>
+          <span className="text-end">{t('total')}</span>
           <span className="text-center">واتساب</span>
           <span className="text-center">{language === 'ar' ? 'طباعة' : 'Print'}</span>
         </div>
@@ -5838,6 +6006,7 @@ function OrdersPage() {
                   <div className="flex items-center justify-center">
                     <button
                       type="button"
+                      aria-label={language === 'ar' ? `تحديد الطلب ${order.orderNumber}` : `Select order ${order.orderNumber}`}
                       data-testid={`checkbox-order-desktop-${order.id}`}
                       onClick={(e) => toggleSelectOrder(order.id, e)}
                       className="grid size-5 place-items-center rounded-md border border-border bg-card transition-colors hover:border-primary cursor-pointer"
@@ -5912,6 +6081,7 @@ function OrdersPage() {
                       />
                     )}
                     <select
+                      aria-label={language === 'ar' ? `حالة الطلب ${order.orderNumber}` : `Status for ${order.orderNumber}`}
                       data-testid={`select-status-desktop-${order.id}`}
                       value={order.status}
                       onChange={(e) => changeStatus(order, e.target.value as OrderStatus)}
@@ -6088,8 +6258,10 @@ function OrdersPage() {
             <h3 className="font-display text-xl">{t('confirmBulkStatusTitle')}</h3>
             <button
               type="button"
+              aria-label={t('cancel')}
+              disabled={bulkUpdateOrder.isPending}
               onClick={() => { setIsConfirmingBulk(false); setBulkTargetStatus(null); }}
-              className="rounded-lg p-1 text-muted-foreground hover:bg-muted cursor-pointer"
+              className="rounded-lg p-1 text-muted-foreground hover:bg-muted cursor-pointer disabled:opacity-50"
             >
               <X size={18} />
             </button>
@@ -6235,10 +6407,29 @@ function OrderDetail({
   const [addressCopied, setAddressCopied] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState<string>('');
-  const [pendingPaymentOverride, setPendingPaymentOverride] = useState<Record<string, unknown> | null>(null);
+  const [pendingPaymentOverride, setPendingPaymentOverride] = useState<{
+    kind: 'payment' | 'delivery';
+    payload: Record<string, unknown>;
+  } | null>(null);
   const [paymentOverrideSubmitting, setPaymentOverrideSubmitting] = useState(false);
   const [paymentOverrideError, setPaymentOverrideError] = useState('');
   const [paymentOverrideCode, setPaymentOverrideCode] = useState<string | undefined>(undefined);
+  const saveTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    setIsEditingDeposit(Boolean(startEditingDeposit));
+    setIsEditingDelivery(false);
+    setSaveStatus('idle');
+    setErrorMessage('');
+  }, [order?.id, startEditingDeposit]);
 
   useEscapeKey(true, onClose);
 
@@ -6285,7 +6476,7 @@ function OrderDetail({
     if (!isOwner && order.status === 'delivered') {
       setPaymentOverrideError('');
       setPaymentOverrideCode(undefined);
-      setPendingPaymentOverride(payload);
+      setPendingPaymentOverride({ kind: 'delivery', payload });
       return;
     }
 
@@ -6303,7 +6494,8 @@ function OrderDetail({
           if (updated) {
             queryClient.setQueryData(getGetOrderQueryKey(order.id), updated);
           }
-          setTimeout(() => setSaveStatus('idle'), 3000);
+          if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 3000);
         },
         onError: (err: any) => {
           setSaveStatus('error');
@@ -6328,7 +6520,7 @@ function OrderDetail({
     if (!isOwner && order.status === 'delivered') {
       setPaymentOverrideError('');
       setPaymentOverrideCode(undefined);
-      setPendingPaymentOverride(payload);
+      setPendingPaymentOverride({ kind: 'payment', payload });
       return;
     }
     updateOrder.mutate(
@@ -6354,7 +6546,8 @@ function OrderDetail({
           if (updated) {
             queryClient.setQueryData(getGetOrderQueryKey(order.id), updated);
           }
-          setTimeout(() => setSaveStatus('idle'), 3000);
+          if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 3000);
         },
         onError: (err: any) => {
           setSaveStatus('error');
@@ -6386,7 +6579,7 @@ function OrderDetail({
     if (!isOwner && order.status === 'delivered') {
       setPaymentOverrideError('');
       setPaymentOverrideCode(undefined);
-      setPendingPaymentOverride(payload);
+      setPendingPaymentOverride({ kind: 'payment', payload });
       return;
     }
 
@@ -6412,7 +6605,8 @@ function OrderDetail({
           if (updated) {
             queryClient.setQueryData(getGetOrderQueryKey(order.id), updated);
           }
-          setTimeout(() => setSaveStatus('idle'), 3000);
+          if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 3000);
         },
         onError: (err: any) => {
           setSaveStatus('error');
@@ -6433,7 +6627,7 @@ function OrderDetail({
     try {
       const updated = await patchOrderWithOverride(
         order.id,
-        pendingPaymentOverride,
+        pendingPaymentOverride.payload,
         password,
         reason,
       );
@@ -6454,7 +6648,8 @@ function OrderDetail({
         queryClient.setQueryData(getGetOrderQueryKey(order.id), updated);
       }
       setPendingPaymentOverride(null);
-      setTimeout(() => setSaveStatus('idle'), 3000);
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 3000);
     } catch (err) {
       const apiErr = err as OverrideApiError;
       setPaymentOverrideError(apiErr.message || (language === 'ar' ? 'فشل تأكيد التعديل.' : 'Override failed.'));
@@ -6534,10 +6729,14 @@ function OrderDetail({
                     data-testid="button-copy-delivery-address"
                     onClick={() => {
                       if (typeof navigator !== 'undefined' && navigator.clipboard) {
-                        navigator.clipboard.writeText(order.deliveryAddress || '').then(() => {
-                          setAddressCopied(true);
-                          setTimeout(() => setAddressCopied(false), 2000);
-                        });
+                        navigator.clipboard
+                          .writeText(order.deliveryAddress || '')
+                          .then(() => {
+                            setAddressCopied(true);
+                            if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                            copyTimerRef.current = window.setTimeout(() => setAddressCopied(false), 2000);
+                          })
+                          .catch(() => {});
                       }
                     }}
                     className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2 py-1 text-[10px] font-bold hover:bg-muted"
@@ -6947,7 +7146,11 @@ function OrderDetail({
             isOpen={Boolean(pendingPaymentOverride)}
             language={language}
             actionSummary={
-              language === 'ar'
+              pendingPaymentOverride?.kind === 'delivery'
+                ? language === 'ar'
+                  ? `أنت على وشك تعديل بيانات الاستلام / التوصيل للطلب المستلم رقم ${order.orderNumber}.`
+                  : `You are about to modify pickup/delivery details for collected Order #${order.orderNumber}.`
+                : language === 'ar'
                 ? `أنت على وشك تعديل بيانات السداد للطلب المستلم رقم ${order.orderNumber}.`
                 : `You are about to modify payment details for collected Order #${order.orderNumber}.`
             }
@@ -6994,34 +7197,36 @@ function KitchenPage() {
   const [selectedDate, setSelectedDate] = useState<string>(today);
   const [printingKitchenSlip, setPrintingKitchenSlip] = useState(false);
 
-  const ordersQuery = useListOrders({ date: selectedDate });
+  const ordersQuery = useListOrders({ date: selectedDate, limit: 200 } as any);
   const allOrders = Array.isArray(ordersQuery.data) ? ordersQuery.data : [];
-  const productionOrders = allOrders.filter((o) => ['pending', 'accepted', 'preparing', 'ready'].includes(o.status));
+  const productionOrders = useMemo(
+    () => allOrders.filter((o) => ['pending', 'accepted', 'preparing', 'ready'].includes(o.status)),
+    [allOrders],
+  );
 
-  // Aggregate quantities by sweet category
-  const itemMap = new Map<string, { categoryName: string; unit: string; totalQty: number; orderCount: number }>();
-  for (const order of productionOrders) {
-    for (const item of order.items) {
-      const existing = itemMap.get(item.categoryName) || {
-        categoryName: item.categoryName,
-        unit: item.unit,
-        totalQty: 0,
-        orderCount: 0,
-      };
-      existing.totalQty += item.quantity;
-      existing.orderCount += 1;
-      itemMap.set(item.categoryName, existing);
-    }
-  }
+  // Aggregate quantities cleanly by (category, unit) so kilo and half_kilo never collide
+  const aggregatedItems = useMemo(
+    () => aggregateKitchenItems(productionOrders),
+    [productionOrders],
+  );
 
-  const aggregatedItems = [...itemMap.values()].sort((a, b) => b.totalQty - a.totalQty);
+  useEffect(() => {
+    if (!printingKitchenSlip) return;
+    const handleAfterPrint = () => {
+      setPrintingKitchenSlip(false);
+    };
+    window.addEventListener('afterprint', handleAfterPrint);
+    const timer = window.setTimeout(() => {
+      window.print();
+    }, 60);
+    return () => {
+      window.removeEventListener('afterprint', handleAfterPrint);
+      window.clearTimeout(timer);
+    };
+  }, [printingKitchenSlip]);
 
   const handlePrintSlip = () => {
     setPrintingKitchenSlip(true);
-    setTimeout(() => {
-      window.print();
-      setPrintingKitchenSlip(false);
-    }, 50);
   };
 
   return (
@@ -7135,7 +7340,7 @@ function KitchenPage() {
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {aggregatedItems.map((item) => (
               <div
-                key={item.categoryName}
+                key={item.key}
                 className="lift rounded-2xl border border-border bg-card p-5 flex flex-col justify-between"
               >
                 <div>
@@ -7216,7 +7421,7 @@ function KitchenPage() {
             </thead>
             <tbody>
               {aggregatedItems.map((item) => (
-                <tr key={item.categoryName}>
+                <tr key={item.key}>
                   <td><strong>{item.categoryName}</strong></td>
                   <td><strong>{item.totalQty} {unitLabelsAr[item.unit] || item.unit}</strong></td>
                   <td>{item.orderCount} طلب</td>
@@ -7236,11 +7441,12 @@ function StockDemandPage() {
   const { language, t } = useLanguage();
   const access = useStaffAccess();
   const canInventory = hasPermission(access, 'inventory');
+  const canOrders = hasPermission(access, 'orders');
   const queryClient = useQueryClient();
   const categoriesQuery = useListCategories();
-  const ordersQuery = useListOrders(undefined, {
+  const ordersQuery = useListOrders({ limit: 200 } as any, {
     query: {
-      queryKey: getListOrdersQueryKey(),
+      queryKey: getListOrdersQueryKey({ limit: 200 } as any),
       refetchInterval: 15_000,
     },
   });
@@ -7424,6 +7630,7 @@ function StockDemandPage() {
     let totalKilosDemanded = 0;
     let totalHalfKilosDemanded = 0;
     let totalDeficitKilos = 0;
+    let totalDeficitItems = 0;
 
     for (const c of comparisonList) {
       if (c.hasDeficit) deficitCategoriesCount += 1;
@@ -7432,7 +7639,7 @@ function StockDemandPage() {
         totalHalfKilosDemanded += c.halfKiloDemand;
         totalDeficitKilos += c.kiloDeficit + c.halfKiloDeficit * 0.5;
       } else {
-        totalDeficitKilos += c.deficit;
+        totalDeficitItems += c.deficit;
       }
     }
 
@@ -7441,7 +7648,8 @@ function StockDemandPage() {
       totalActiveOrders: filteredOrders.length,
       totalKilosDemanded,
       totalHalfKilosDemanded,
-      totalDeficitKilos,
+      totalDeficitKilos: Number(totalDeficitKilos.toFixed(2)),
+      totalDeficitItems,
     };
   }, [comparisonList, filteredOrders]);
 
@@ -7464,25 +7672,28 @@ function StockDemandPage() {
 
   const handleConfirmRestock = () => {
     if (!restockTarget) return;
-    const qtyToAdd = parseFloat(restockAmount);
-    if (isNaN(qtyToAdd) || qtyToAdd <= 0) {
-      alert(language === 'ar' ? 'يرجى إدخال كمية إنتاج صحيحة أكبر من الصفر' : 'Please enter a valid production amount greater than 0');
+    const rawQty = parseCleanAmount(restockAmount);
+    const { category, unit } = restockTarget;
+    const isDiscrete = unit === 'box' || unit === 'piece';
+    const qtyToAdd = isDiscrete ? Math.floor(rawQty) : Number(rawQty.toFixed(2));
+    if (!Number.isFinite(qtyToAdd) || qtyToAdd <= 0 || (isDiscrete && qtyToAdd !== rawQty)) {
+      alert(
+        language === 'ar'
+          ? isDiscrete
+            ? 'يرجى إدخال عدد صحيح أكبر من الصفر'
+            : 'يرجى إدخال كمية إنتاج صحيحة أكبر من الصفر'
+          : isDiscrete
+          ? 'Please enter a valid whole number greater than 0'
+          : 'Please enter a valid production amount greater than 0',
+      );
       return;
     }
 
-    const { category, unit } = restockTarget;
-    let patchData: { stockQuantity?: number; halfKiloStock?: number } = {};
-
-    if (unit === 'half_kilo') {
-      const current = Number(category.halfKiloStock) || 0;
-      patchData = { halfKiloStock: current + qtyToAdd };
-    } else {
-      const current = Number(category.stockQuantity) || 0;
-      patchData = { stockQuantity: current + qtyToAdd };
-    }
+    const patchData: Record<string, number> =
+      unit === 'half_kilo' ? { halfKiloStockDelta: qtyToAdd } : { stockDelta: qtyToAdd };
 
     updateCategory.mutate(
-      { categoryId: category.id, data: patchData },
+      { categoryId: category.id, data: patchData as any },
       {
         onSuccess: () => {
           queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
@@ -7490,8 +7701,15 @@ function StockDemandPage() {
           setRestockTarget(null);
           setRestockAmount('');
         },
-        onError: () => {
-          alert(language === 'ar' ? 'تعذر تحديث المخزون، يرجى المحاولة مرة أخرى' : 'Failed to update stock, please try again');
+        onError: (err) => {
+          alert(
+            extractCleanApiError(
+              err,
+              language === 'ar'
+                ? 'تعذر تحديث المخزون، يرجى المحاولة مرة أخرى'
+                : 'Failed to update stock, please try again',
+            ),
+          );
         },
       },
     );
@@ -7526,20 +7744,24 @@ function StockDemandPage() {
           <p className="mt-2 text-sm text-muted-foreground">{t('stockDemandSubtitle')}</p>
         </div>
         <div className="flex items-center gap-2">
-          <Link
-            href="/admin/kitchen"
-            className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-bold text-foreground hover:bg-muted shadow-sm transition-colors"
-          >
-            <ChefHat size={15} className="text-[hsl(38_74%_63%)]" />
-            <span>{language === 'ar' ? 'فتح إذن تشغيل المعمل' : 'Open Kitchen Sheet'}</span>
-          </Link>
-          <Link
-            href="/admin/categories"
-            className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-bold text-foreground hover:bg-muted shadow-sm transition-colors"
-          >
-            <Package size={15} className="text-primary" />
-            <span>{t('categoriesStock')}</span>
-          </Link>
+          {canOrders && (
+            <Link
+              href="/admin/kitchen"
+              className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-bold text-foreground hover:bg-muted shadow-sm transition-colors"
+            >
+              <ChefHat size={15} className="text-[hsl(38_74%_63%)]" />
+              <span>{language === 'ar' ? 'فتح إذن تشغيل المعمل' : 'Open Kitchen Sheet'}</span>
+            </Link>
+          )}
+          {canInventory && (
+            <Link
+              href="/admin/categories"
+              className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-bold text-foreground hover:bg-muted shadow-sm transition-colors"
+            >
+              <Package size={15} className="text-primary" />
+              <span>{t('categoriesStock')}</span>
+            </Link>
+          )}
         </div>
       </div>
 
@@ -7582,8 +7804,8 @@ function StockDemandPage() {
           <p className="mt-2 text-xs font-semibold text-muted-foreground">
             {kpis.deficitCategoriesCount > 0
               ? language === 'ar'
-                ? `مطلوب خبيز وتجهيز ما يقرب من ${kpis.totalDeficitKilos} كجم إضافية لتغطية الحجوزات`
-                : `Need to bake approx ${kpis.totalDeficitKilos} kg to fulfill active reservations`
+                ? `مطلوب خبيز وتجهيز ${kpis.totalDeficitKilos} كجم${kpis.totalDeficitItems > 0 ? ` + ${kpis.totalDeficitItems} علبة/قطعة` : ''} إضافية لتغطية الحجوزات`
+                : `Need approx ${kpis.totalDeficitKilos} kg${kpis.totalDeficitItems > 0 ? ` + ${kpis.totalDeficitItems} box/pc` : ''} to fulfill active reservations`
               : language === 'ar'
                 ? 'جميع الأصناف مغطاة بالكامل بالمخزون المتوفر ✨'
                 : 'All sweets are fully covered by stock ✨'}
@@ -8096,6 +8318,7 @@ function StockDemandPage() {
               </div>
               <button
                 type="button"
+                aria-label={language === 'ar' ? 'إغلاق' : 'Close'}
                 onClick={() => setRestockTarget(null)}
                 className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted"
               >
@@ -8209,6 +8432,7 @@ function StockDemandPage() {
               </div>
               <button
                 type="button"
+                aria-label={language === 'ar' ? 'إغلاق' : 'Close'}
                 onClick={() => setDrillDownTarget(null)}
                 className="rounded-xl p-2 text-muted-foreground hover:bg-muted"
               >
@@ -8223,9 +8447,9 @@ function StockDemandPage() {
             </div>
 
             <div className="mt-5 space-y-3">
-              {drillDownTarget.orders.map(({ order, quantity }) => (
+              {drillDownTarget.orders.map(({ order, quantity }, idx) => (
                 <div
-                  key={order.id}
+                  key={`${order.id}-${idx}`}
                   className="rounded-2xl border border-border bg-background p-4 shadow-2xs hover:border-primary/50 transition-colors"
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -8242,7 +8466,7 @@ function StockDemandPage() {
                       </p>
                     </div>
 
-                    <div className="text-right">
+                    <div className="text-end">
                       <span className="rounded-xl bg-primary/10 px-2.5 py-1 text-xs font-bold text-primary block">
                         {quantity}{' '}
                         {drillDownTarget.unit === 'half_kilo'
@@ -8268,14 +8492,16 @@ function StockDemandPage() {
                         <MessageSquare size={12} />
                         <span>واتساب</span>
                       </a>
-                      <Link
-                        href={`/admin/orders?search=${encodeURIComponent(order.orderNumber)}`}
-                        onClick={() => setDrillDownTarget(null)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-bold text-foreground hover:bg-muted shadow-2xs transition-colors"
-                      >
-                        <span>{language === 'ar' ? 'فتح الطلب' : 'Open'}</span>
-                        <ArrowRight size={11} className="rtl:rotate-180" />
-                      </Link>
+                      {canOrders && (
+                        <Link
+                          href={`/admin/orders?orderId=${order.id}`}
+                          onClick={() => setDrillDownTarget(null)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-bold text-foreground hover:bg-muted shadow-2xs transition-colors"
+                        >
+                          <span>{language === 'ar' ? 'فتح الطلب' : 'Open'}</span>
+                          <ArrowRight size={11} className="rtl:rotate-180" />
+                        </Link>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -8297,6 +8523,7 @@ function CategoriesPage() {
   const deleteCategory = useDeleteCategory();
   const [editing, setEditing] = useState<Category | 'new' | null>(null);
   const [photoEditing, setPhotoEditing] = useState<Category | null>(null);
+  const [categoryError, setCategoryError] = useState('');
   const [form, setForm] = useState({
     name: '',
     unit: 'kilo',
@@ -8310,6 +8537,7 @@ function CategoriesPage() {
   });
 
   const openForm = (category: Category | 'new') => {
+    setCategoryError('');
     setEditing(category);
     if (category === 'new') {
       setForm({
@@ -8329,7 +8557,7 @@ function CategoriesPage() {
         unit: category.unit,
         price: String(category.pricePerUnit),
         stock: String(category.stockQuantity),
-        threshold: String(category.lowStockThreshold ?? '5'),
+        threshold: String(category.lowStockThreshold ?? 5),
         halfKiloPrice: category.halfKiloPrice !== null && category.halfKiloPrice !== undefined ? String(category.halfKiloPrice) : '',
         halfKiloStock: category.halfKiloStock !== undefined ? String(category.halfKiloStock) : '0',
         halfKiloThreshold: category.halfKiloThreshold !== undefined ? String(category.halfKiloThreshold) : '5',
@@ -8338,38 +8566,119 @@ function CategoriesPage() {
     }
   };
 
+  const parseNonNeg = (raw: string, fallback: number): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+
   const save = () => {
+    setCategoryError('');
+    const trimmedName = form.name.trim();
+    if (!trimmedName) {
+      setCategoryError(language === 'ar' ? 'اسم الصنف مطلوب' : 'Category name is required');
+      return;
+    }
+    const pricePerUnit = parseNonNeg(form.price, -1);
+    const stockQuantity = parseNonNeg(form.stock, -1);
+    const lowStockThreshold = parseNonNeg(form.threshold, 5);
     const isKilo = form.unit === 'kilo';
+    const halfKiloPrice = isKilo && form.halfKiloPrice.trim() ? parseNonNeg(form.halfKiloPrice, -1) : null;
+    const halfKiloStock = isKilo ? parseNonNeg(form.halfKiloStock, 0) : 0;
+    const halfKiloThreshold = isKilo ? parseNonNeg(form.halfKiloThreshold, 5) : 5;
+
+    if (
+      pricePerUnit === null ||
+      pricePerUnit < 0 ||
+      stockQuantity === null ||
+      stockQuantity < 0 ||
+      lowStockThreshold === null ||
+      (halfKiloPrice !== null && halfKiloPrice < 0) ||
+      halfKiloStock === null ||
+      halfKiloThreshold === null
+    ) {
+      setCategoryError(language === 'ar' ? 'يرجى إدخال أسعار وكميات صحيحة (0 أو أكبر)' : 'Please enter valid non-negative numbers');
+      return;
+    }
+
+    const trimmedImg = form.imageUrl.trim();
+    if (trimmedImg && !isSafeClientImageUrl(trimmedImg)) {
+      setCategoryError(
+        language === 'ar'
+          ? 'رابط أو صيغة الصورة غير صالحة (مسموح برابط https أو صورة JPG/PNG/WebP أقل من 90 كيلوبايت)'
+          : 'Invalid image URL or unsupported format',
+      );
+      return;
+    }
+
     const data = {
-      name: form.name.trim(),
+      name: trimmedName,
       unit: form.unit as 'kilo' | 'half_kilo' | 'box' | 'piece',
-      pricePerUnit: Number(form.price),
-      stockQuantity: Number(form.stock),
-      lowStockThreshold: Number(form.threshold) || 5,
-      halfKiloPrice: isKilo && form.halfKiloPrice ? Number(form.halfKiloPrice) : null,
-      halfKiloStock: isKilo ? Number(form.halfKiloStock || 0) : 0,
-      halfKiloThreshold: isKilo ? Number(form.halfKiloThreshold || 5) : 5,
-      imageUrl: form.imageUrl.trim() || undefined,
+      pricePerUnit,
+      stockQuantity,
+      lowStockThreshold,
+      halfKiloPrice,
+      halfKiloStock,
+      halfKiloThreshold,
+      imageUrl: trimmedImg ? trimmedImg : editing === 'new' ? undefined : null,
     };
+
+    const onSuccess = () => {
+      queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
+      queryClient.invalidateQueries({ queryKey: getGetDashboardSummaryQueryKey() });
+      setEditing(null);
+      setCategoryError('');
+    };
+    const onError = (err: unknown) => {
+      setCategoryError(
+        extractCleanApiError(err, language === 'ar' ? 'تعذر حفظ بيانات الصنف.' : 'Failed to save category.'),
+      );
+    };
+
     if (editing === 'new') {
-      createCategory.mutate({ data }, {
-        onSuccess: () => {
-          queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
-          setEditing(null);
-        },
-      });
+      createCategory.mutate({ data: data as any }, { onSuccess, onError });
     } else if (editing) {
-      updateCategory.mutate({ categoryId: editing.id, data }, {
-        onSuccess: () => {
-          queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
-          setEditing(null);
-        },
-      });
+      updateCategory.mutate({ categoryId: editing.id, data: data as any }, { onSuccess, onError });
     }
   };
 
-  const savePhoto = (imageUrl: string) => { if (!photoEditing) return; updateCategory.mutate({ categoryId: photoEditing.id, data: { imageUrl } }, { onSuccess: () => { queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() }); setPhotoEditing(null); } }); };
-  const remove = (category: Category) => { if (window.confirm(language === 'ar' ? `حذف ${category.name} من الرف؟` : `Remove ${category.name} from the shelf?`)) deleteCategory.mutate({ categoryId: category.id }, { onSuccess: () => queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() }) }); };
+  const savePhoto = (imageUrl: string) => {
+    if (!photoEditing) return;
+    if (!isSafeClientImageUrl(imageUrl)) {
+      alert(language === 'ar' ? 'رابط أو صيغة الصورة غير صالحة.' : 'Invalid image URL or format.');
+      return;
+    }
+    updateCategory.mutate(
+      { categoryId: photoEditing.id, data: { imageUrl } },
+      {
+        onSuccess: () => {
+          queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
+          queryClient.invalidateQueries({ queryKey: getGetDashboardSummaryQueryKey() });
+          setPhotoEditing(null);
+        },
+        onError: (err) => {
+          alert(extractCleanApiError(err, language === 'ar' ? 'تعذر حفظ صورة الصنف.' : 'Failed to save photo.'));
+        },
+      },
+    );
+  };
+  const remove = (category: Category) => {
+    if (window.confirm(language === 'ar' ? `حذف ${category.name} من الرف؟` : `Remove ${category.name} from the shelf?`)) {
+      deleteCategory.mutate(
+        { categoryId: category.id },
+        {
+          onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
+            queryClient.invalidateQueries({ queryKey: getGetDashboardSummaryQueryKey() });
+          },
+          onError: (err) => {
+            alert(extractCleanApiError(err, language === 'ar' ? 'تعذر حذف الصنف.' : 'Failed to remove category.'));
+          },
+        },
+      );
+    }
+  };
   const categories = Array.isArray(categoriesQuery.data) ? categoriesQuery.data : [];
   return (
     <div className="mx-auto max-w-[1200px]">
@@ -8413,9 +8722,11 @@ function CategoriesPage() {
               <div key={category.id} data-testid={`card-inventory-${category.id}`} className="rounded-2xl border border-border bg-card p-5">
                 <div className="flex items-start justify-between">
                   <div className="flex items-center gap-3.5">
-                    <div
+                    <button
+                      type="button"
                       className="group/pic relative size-14 rounded-xl overflow-hidden border border-border shadow-sm shrink-0 cursor-pointer"
                       onClick={() => setPhotoEditing(category)}
+                      aria-label={t('changePhoto')}
                       title={t('changePhoto')}
                     >
                       <img
@@ -8429,7 +8740,7 @@ function CategoriesPage() {
                       <div className="absolute inset-0 bg-black/40 opacity-0 group-hover/pic:opacity-100 transition-opacity flex items-center justify-center text-white">
                         <Camera size={18} />
                       </div>
-                    </div>
+                    </button>
                     <div>
                       <div className="flex items-center gap-2">
                         <h2 className="font-semibold">{category.name}</h2>
@@ -8439,7 +8750,7 @@ function CategoriesPage() {
                       </div>
                       <p className="mt-1 text-xs text-muted-foreground">
                         {isKilo
-                          ? `${money.format(category.pricePerUnit)} / ${t('kiloUnit')} · ${money.format(category.halfKiloPrice || Math.round(category.pricePerUnit / 2))} / ${t('halfKiloUnit')}`
+                          ? `${money.format(category.pricePerUnit)} / ${t('kiloUnit')} · ${money.format(getHalfKiloPrice(category))} / ${t('halfKiloUnit')}`
                           : `${money.format(category.pricePerUnit)} / ${getUnitLabel(category.unit, language)}`}
                       </p>
                     </div>
@@ -8472,7 +8783,7 @@ function CategoriesPage() {
                       <div className="flex items-center justify-between text-xs text-muted-foreground font-semibold">
                         <span>{language === 'ar' ? 'مخزون نصف الكيلو' : '0.5 kg Stock'}</span>
                         <span className="font-mono text-foreground font-bold">
-                          {money.format(category.halfKiloPrice || Math.round(category.pricePerUnit / 2))}
+                          {money.format(getHalfKiloPrice(category))}
                         </span>
                       </div>
                       <p className="mt-2 font-display text-2xl font-bold">
@@ -8506,6 +8817,7 @@ function CategoriesPage() {
 
                 <div className="mt-4 flex flex-wrap justify-end gap-2 border-t border-border/60 pt-3">
                   <button
+                    type="button"
                     data-testid={`button-change-photo-${category.id}`}
                     onClick={() => setPhotoEditing(category)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-xs font-bold text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
@@ -8541,9 +8853,10 @@ function CategoriesPage() {
           editing={editing}
           form={form}
           setForm={setForm}
-          onClose={() => setEditing(null)}
+          onClose={() => { setEditing(null); setCategoryError(''); }}
           onSave={save}
           isPending={createCategory.isPending || updateCategory.isPending}
+          saveError={categoryError}
         />
       )}
       {photoEditing && (
@@ -8563,18 +8876,25 @@ function ChangeCategoryPictureModal({ category, onClose, onSave, isPending }: { 
   const [selectedUrl, setSelectedUrl] = useState(category.imageUrl || getCategoryFallbackImage(category.name));
   const [customInput, setCustomInput] = useState(category.imageUrl || '');
   const [isProcessing, setIsProcessing] = useState(false);
+  const [uploadError, setUploadError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setIsProcessing(true);
+    setUploadError('');
     try {
       const dataUrl = await compressImageFile(file);
       setSelectedUrl(dataUrl);
       setCustomInput(dataUrl);
     } catch (err) {
       console.error('Failed to process image', err);
+      setUploadError(
+        language === 'ar'
+          ? 'تعذر ضغط الصورة بالحجم المسموح. اختر صورة أصغر بصيغة JPG أو PNG.'
+          : 'Could not compress image within allowed limit. Choose a smaller JPG/PNG.',
+      );
     } finally {
       setIsProcessing(false);
     }
@@ -8582,7 +8902,7 @@ function ChangeCategoryPictureModal({ category, onClose, onSave, isPending }: { 
 
   useEscapeKey(true, onClose);
 
-  return <div role="dialog" aria-modal="true" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} className="fixed inset-0 z-50 flex items-end justify-center bg-[hsl(164_31%_18%/0.4)] p-0 backdrop-blur-sm sm:items-center sm:p-5"><div className="w-full max-w-lg rounded-t-3xl bg-card p-6 shadow-xl sm:rounded-3xl max-h-[92vh] overflow-y-auto"><div className="flex items-start justify-between"><div><p className="text-xs font-bold ltr:uppercase ltr:tracking-[0.16em] rtl:tracking-normal text-[hsl(9_54%_63%)]">{t('changeCategoryPictureTitle')}</p><h2 className="mt-1 font-display text-2xl">{category.name}</h2></div><button type="button" data-testid="button-close-photo-modal" onClick={onClose} className="rounded-xl border border-border p-2 text-muted-foreground hover:bg-muted hover:text-foreground active:scale-95 transition-all" aria-label="إغلاق"><X size={17} /></button></div><div className="mt-5 relative aspect-[16/9] w-full overflow-hidden rounded-2xl border border-border bg-muted shadow-inner"><img src={selectedUrl} alt={category.name} className="size-full object-cover" onError={(e) => { e.currentTarget.src = getCategoryFallbackImage(category.name); }} /><div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" /><span className="absolute bottom-3 start-3 rounded-lg bg-black/40 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur-sm">{language === 'ar' ? 'معاينة الصورة الحالية' : 'Current preview'}</span></div><div className="mt-4"><input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleFileUpload} /><button type="button" data-testid="button-upload-device-photo" disabled={isProcessing} onClick={() => fileInputRef.current?.click()} className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary/40 bg-primary/5 px-4 py-3 text-sm font-bold text-primary hover:bg-primary/10 transition-colors disabled:opacity-50">{isProcessing ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}<span>{isProcessing ? t('uploadingPhoto') : t('uploadFromDevice')}</span></button></div><div className="mt-5"><p className="text-xs font-bold text-muted-foreground mb-2.5">{t('selectPresetImage')}</p><div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{SWEET_IMAGE_PRESETS.map((preset) => { const isSelected = selectedUrl === preset.url; return <button key={preset.url} type="button" onClick={() => { setSelectedUrl(preset.url); setCustomInput(preset.url); }} className={`flex items-center gap-2 rounded-xl border p-2 text-start transition-all ${isSelected ? 'border-primary bg-primary/10 ring-2 ring-primary/30 font-bold text-primary' : 'border-border bg-card hover:bg-muted text-foreground'}`}><img src={preset.url} alt="" className="size-8 rounded-lg object-cover shrink-0" /><span className="text-xs truncate">{language === 'ar' ? preset.label : preset.labelEn}</span></button>; })}</div></div><div className="mt-5"><label className="block text-xs font-bold text-muted-foreground mb-1.5">{t('customUrl')}</label><input data-testid="input-photo-custom-url" value={customInput} onChange={(e) => { setCustomInput(e.target.value); if (e.target.value.trim()) setSelectedUrl(e.target.value.trim()); }} placeholder={t('imageUrlPlaceholder')} className="w-full rounded-xl border border-input bg-background px-3.5 py-2.5 text-xs outline-none focus:border-primary" /></div><div className="mt-6 flex justify-end gap-2 border-t border-border pt-4"><button data-testid="button-cancel-photo-modal" type="button" onClick={onClose} className="rounded-xl px-4 py-2.5 text-sm font-bold text-muted-foreground hover:bg-muted">{t('cancel')}</button><button data-testid="button-save-photo-modal" type="button" disabled={!selectedUrl || isPending || isProcessing} onClick={() => onSave(selectedUrl)} className="inline-flex items-center gap-2 rounded-xl bg-primary px-5 py-2.5 text-sm font-bold text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50">{isPending ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}<span>{t('savePhoto')}</span></button></div></div></div>;
+  return <div role="dialog" aria-modal="true" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} className="fixed inset-0 z-50 flex items-end justify-center bg-[hsl(164_31%_18%/0.4)] p-0 backdrop-blur-sm sm:items-center sm:p-5"><div className="w-full max-w-lg rounded-t-3xl bg-card p-6 shadow-xl sm:rounded-3xl max-h-[92vh] overflow-y-auto"><div className="flex items-start justify-between"><div><p className="text-xs font-bold ltr:uppercase ltr:tracking-[0.16em] rtl:tracking-normal text-[hsl(9_54%_63%)]">{t('changeCategoryPictureTitle')}</p><h2 className="mt-1 font-display text-2xl">{category.name}</h2></div><button type="button" data-testid="button-close-photo-modal" onClick={onClose} className="rounded-xl border border-border p-2 text-muted-foreground hover:bg-muted hover:text-foreground active:scale-95 transition-all" aria-label={language === 'ar' ? 'إغلاق' : 'Close'}><X size={17} /></button></div><div className="mt-5 relative aspect-[16/9] w-full overflow-hidden rounded-2xl border border-border bg-muted shadow-inner"><img src={selectedUrl} alt={category.name} className="size-full object-cover" onError={(e) => { e.currentTarget.src = getCategoryFallbackImage(category.name); }} /><div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" /><span className="absolute bottom-3 start-3 rounded-lg bg-black/40 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur-sm">{language === 'ar' ? 'معاينة الصورة الحالية' : 'Current preview'}</span></div><div className="mt-4"><input ref={fileInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={handleFileUpload} /><button type="button" data-testid="button-upload-device-photo" disabled={isProcessing} onClick={() => fileInputRef.current?.click()} className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary/40 bg-primary/5 px-4 py-3 text-sm font-bold text-primary hover:bg-primary/10 transition-colors disabled:opacity-50">{isProcessing ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}<span>{isProcessing ? t('uploadingPhoto') : t('uploadFromDevice')}</span></button>{uploadError && <p className="mt-2 text-xs font-semibold text-destructive">{uploadError}</p>}</div><div className="mt-5"><p className="text-xs font-bold text-muted-foreground mb-2.5">{t('selectPresetImage')}</p><div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{SWEET_IMAGE_PRESETS.map((preset) => { const isSelected = selectedUrl === preset.url; return <button key={preset.url} type="button" onClick={() => { setSelectedUrl(preset.url); setCustomInput(preset.url); setUploadError(''); }} className={`flex items-center gap-2 rounded-xl border p-2 text-start transition-all ${isSelected ? 'border-primary bg-primary/10 ring-2 ring-primary/30 font-bold text-primary' : 'border-border bg-card hover:bg-muted text-foreground'}`}><img src={preset.url} alt="" className="size-8 rounded-lg object-cover shrink-0" /><span className="text-xs truncate">{language === 'ar' ? preset.label : preset.labelEn}</span></button>; })}</div></div><div className="mt-5"><label className="block text-xs font-bold text-muted-foreground mb-1.5">{t('customUrl')}</label><input data-testid="input-photo-custom-url" value={customInput} onChange={(e) => { setCustomInput(e.target.value); setUploadError(''); if (e.target.value.trim()) setSelectedUrl(e.target.value.trim()); }} placeholder={t('imageUrlPlaceholder')} className="w-full rounded-xl border border-input bg-background px-3.5 py-2.5 text-xs outline-none focus:border-primary" /></div><div className="mt-6 flex justify-end gap-2 border-t border-border pt-4"><button data-testid="button-cancel-photo-modal" type="button" onClick={onClose} className="rounded-xl px-4 py-2.5 text-sm font-bold text-muted-foreground hover:bg-muted">{t('cancel')}</button><button data-testid="button-save-photo-modal" type="button" disabled={!selectedUrl || isPending || isProcessing} onClick={() => onSave(selectedUrl)} className="inline-flex items-center gap-2 rounded-xl bg-primary px-5 py-2.5 text-sm font-bold text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50">{isPending ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}<span>{t('savePhoto')}</span></button></div></div></div>;
 }
 
 function CategoryModal({
@@ -8592,6 +8912,7 @@ function CategoryModal({
   onClose,
   onSave,
   isPending,
+  saveError,
 }: {
   editing: Category | 'new';
   form: {
@@ -8619,9 +8940,11 @@ function CategoryModal({
   onClose: () => void;
   onSave: () => void;
   isPending: boolean;
+  saveError?: string;
 }) {
   const { t, language, setLanguage } = useLanguage();
   const [isProcessing, setIsProcessing] = useState(false);
+  const [uploadError, setUploadError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const update = (key: keyof typeof form, value: string) => setForm({ ...form, [key]: value });
   const previewImage = form.imageUrl || getCategoryFallbackImage(form.name);
@@ -8630,11 +8953,17 @@ function CategoryModal({
     const file = e.target.files?.[0];
     if (!file) return;
     setIsProcessing(true);
+    setUploadError('');
     try {
       const dataUrl = await compressImageFile(file);
       update('imageUrl', dataUrl);
     } catch (err) {
       console.error('Failed to process image', err);
+      setUploadError(
+        language === 'ar'
+          ? 'تعذر ضغط الصورة بالحجم المسموح. اختر صورة أصغر بصيغة JPG أو PNG.'
+          : 'Could not compress image within allowed limit. Choose a smaller JPG/PNG.',
+      );
     } finally {
       setIsProcessing(false);
     }
@@ -8690,7 +9019,7 @@ function CategoryModal({
                   placeholder={t('imageUrlPlaceholder')}
                   className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs font-normal outline-none focus:border-primary"
                 />
-                <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleFileUpload} />
+                <input ref={fileInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={handleFileUpload} />
                 <button
                   type="button"
                   data-testid="button-modal-upload-photo"
@@ -8886,6 +9215,12 @@ function CategoryModal({
           )}
         </div>
 
+        {(uploadError || saveError) && (
+          <div className="mt-4 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs font-semibold text-destructive">
+            {uploadError || saveError}
+          </div>
+        )}
+
         <div className="mt-7 flex justify-end gap-2">
           <button
             type="button"
@@ -8898,7 +9233,7 @@ function CategoryModal({
           <button
             type="button"
             data-testid="button-save-category"
-            disabled={!form.name || !form.price || !form.stock || isPending}
+            disabled={!form.name.trim() || !form.price.trim() || !form.stock.trim() || isPending}
             onClick={onSave}
             className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all disabled:opacity-50"
           >
@@ -8990,8 +9325,8 @@ function AnalyticsPage() {
     ];
 
     const rows = list.map((item) => [
-      `"${item.categoryName.replace(/"/g, '""')}"`,
-      item.unit || '',
+      sanitizeCsvCell(item.categoryName),
+      sanitizeCsvCell(item.unit || ''),
       item.kilosSold ?? 0,
       item.halfKilosSold ?? 0,
       item.totalWeightKg ?? 0,
@@ -9002,12 +9337,12 @@ function AnalyticsPage() {
       `${item.revenueShare ?? 0}%`,
     ]);
 
-    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\r\n');
+    const csvContent = '\uFEFF' + [headers.map(sanitizeCsvCell).join(','), ...rows.map((r) => r.join(','))].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `sales-analytics-${timeframe}-${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `sales-analytics-${timeframe}-${getTodayCairoIso()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -9257,6 +9592,7 @@ function AnalyticsPage() {
                   {searchSweet && (
                     <button
                       type="button"
+                      aria-label={language === 'ar' ? 'مسح البحث' : 'Clear search'}
                       onClick={() => setSearchSweet('')}
                       className="absolute right-2.5 rtl:right-auto rtl:left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                     >
@@ -9518,6 +9854,7 @@ function TeamPage() {
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
   const [editingCredentialsMember, setEditingCredentialsMember] = useState<ExtendedStaffMember | null>(null);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const [savingUserId, setSavingUserId] = useState<string | null>(null);
 
   const members = (Array.isArray(usersQuery.data) ? usersQuery.data : []) as ExtendedStaffMember[];
 
@@ -9527,6 +9864,15 @@ function TeamPage() {
   const updateDraft = (member: ExtendedStaffMember, patch: Partial<{ staffAccess: boolean; permissions: StaffPermission[] }>) => {
     const current = getDraft(member);
     setDrafts((value) => ({ ...value, [member.userId]: { ...current, ...patch } }));
+  };
+
+  const clearDraft = (userId: string) => {
+    setDrafts((prev) => {
+      if (!(userId in prev)) return prev;
+      const next = { ...prev };
+      delete next[userId];
+      return next;
+    });
   };
 
   const save = (member: ExtendedStaffMember) => {
@@ -9540,14 +9886,19 @@ function TeamPage() {
       );
       if (!proceed) return;
     }
+    setSavingUserId(member.userId);
     updateUser.mutate({ userId: member.userId, data: { ...data, permissions: cleanedPermissions } }, {
       onSuccess: () => {
+        clearDraft(member.userId);
         queryClient.invalidateQueries({ queryKey: getListStaffUsersQueryKey() });
         queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
         queryClient.invalidateQueries({ queryKey: ['/api/shifts/me'] });
       },
       onError: () => {
         alert(language === 'ar' ? 'تعذر حفظ صلاحيات الموظف.' : 'Failed to save staff permissions.');
+      },
+      onSettled: () => {
+        setSavingUserId((curr) => (curr === member.userId ? null : curr));
       },
     });
   };
@@ -9560,7 +9911,7 @@ function TeamPage() {
         ...getStaffAuthHeaders(),
       };
 
-      const res = await fetch(`/api/staff/users/${member.userId}`, {
+      const res = await fetch(`/api/staff/users/${encodeURIComponent(member.userId)}`, {
         method: 'PATCH',
         headers,
         credentials: 'include',
@@ -9571,6 +9922,7 @@ function TeamPage() {
         }),
       });
       if (res.ok) {
+        clearDraft(member.userId);
         queryClient.invalidateQueries({ queryKey: getListStaffUsersQueryKey() });
       } else {
         alert(language === 'ar' ? 'تعذر قبول الموظف' : 'Failed to approve staff');
@@ -9595,12 +9947,13 @@ function TeamPage() {
         ...getStaffAuthHeaders(),
       };
 
-      const res = await fetch(`/api/staff/users/${member.userId}`, {
+      const res = await fetch(`/api/staff/users/${encodeURIComponent(member.userId)}`, {
         method: 'DELETE',
         headers,
         credentials: 'include',
       });
       if (res.ok) {
+        clearDraft(member.userId);
         queryClient.invalidateQueries({ queryKey: getListStaffUsersQueryKey() });
         queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
       } else {
@@ -9844,6 +10197,7 @@ function TeamPage() {
                             onClick={() => handleRejectOrDelete(member, false)}
                             disabled={actionLoadingId === member.userId}
                             className="rounded-xl border border-border p-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                            aria-label={language === 'ar' ? 'حذف الموظف' : 'Delete Staff'}
                             title={language === 'ar' ? 'حذف الموظف' : 'Delete Staff'}
                           >
                             <Trash2 size={15} />
@@ -9883,10 +10237,10 @@ function TeamPage() {
                           type="button"
                           data-testid={`button-save-staff-${member.userId}`}
                           onClick={() => save(member)}
-                          disabled={updateUser.isPending}
+                          disabled={savingUserId === member.userId}
                           className="mt-5 inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-3 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all disabled:opacity-50"
                         >
-                          {updateUser.isPending && <Loader2 size={15} className="animate-spin" />} {t('savePermissions')}
+                          {savingUserId === member.userId && <Loader2 size={15} className="animate-spin" />} {t('savePermissions')}
                         </button>
                       </div>
                     </article>
@@ -9956,12 +10310,8 @@ function EmployeeRevenueProfilePage() {
       setPrintingDay(null);
     };
     window.addEventListener('afterprint', handleAfterPrint);
-    const timer = window.setTimeout(() => {
-      window.print();
-    }, 80);
     return () => {
       window.removeEventListener('afterprint', handleAfterPrint);
-      window.clearTimeout(timer);
     };
   }, [printingDay]);
 
@@ -10263,7 +10613,11 @@ function EmployeeRevenueProfilePage() {
 
       {printingDay && (
         <Suspense fallback={null}>
-          <PrintableEmployeeDailyReport employee={employee} day={printingDay} />
+          <PrintableEmployeeDailyReport
+            employee={employee}
+            day={printingDay}
+            onReady={() => window.print()}
+          />
         </Suspense>
       )}
     </div>
@@ -10398,7 +10752,7 @@ function BuiltInSignInPage() {
         setRegUsername('');
         setRegEmail('');
         setRegPassword('');
-        botProtection.refreshProtection();
+        botProtection.refreshProtection(true);
       } else {
         botProtection.refreshProtection();
         setError(data.error || (language === 'ar' ? 'تعذر إرسال طلب الحساب' : 'Failed to submit registration'));
@@ -10436,6 +10790,7 @@ function BuiltInSignInPage() {
               setError('');
               setPendingNotice(false);
               setDisabledNotice(false);
+              botProtection.setTurnstileToken('');
             }}
             className={`flex items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold transition-all ${
               activeTab === 'owner'
@@ -10455,6 +10810,7 @@ function BuiltInSignInPage() {
               setError('');
               setPendingNotice(false);
               setDisabledNotice(false);
+              botProtection.setTurnstileToken('');
             }}
             className={`flex items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold transition-all ${
               activeTab === 'staff'
@@ -10511,6 +10867,7 @@ function BuiltInSignInPage() {
               <TurnstileWidget
                 siteKey={botProtection.turnstileSiteKey}
                 language={language}
+                action="login"
                 resetSignal={botProtection.resetSignal}
                 onVerify={botProtection.setTurnstileToken}
               />
@@ -10540,6 +10897,7 @@ function BuiltInSignInPage() {
                   setError('');
                   setPendingNotice(false);
                   setDisabledNotice(false);
+                  botProtection.setTurnstileToken('');
                 }}
                 className={`flex-1 pb-3 text-center border-b-2 transition-colors ${
                   staffSubTab === 'login'
@@ -10557,6 +10915,7 @@ function BuiltInSignInPage() {
                   setPendingNotice(false);
                   setDisabledNotice(false);
                   setRegSuccess(false);
+                  botProtection.setTurnstileToken('');
                 }}
                 className={`flex-1 pb-3 text-center border-b-2 transition-colors ${
                   staffSubTab === 'register'
@@ -10638,6 +10997,7 @@ function BuiltInSignInPage() {
                 <TurnstileWidget
                   siteKey={botProtection.turnstileSiteKey}
                   language={language}
+                  action="login"
                   resetSignal={botProtection.resetSignal}
                   onVerify={botProtection.setTurnstileToken}
                 />
@@ -10749,6 +11109,7 @@ function BuiltInSignInPage() {
                     <TurnstileWidget
                       siteKey={botProtection.turnstileSiteKey}
                       language={language}
+                      action="register"
                       resetSignal={botProtection.resetSignal}
                       onVerify={botProtection.setTurnstileToken}
                     />
@@ -10855,7 +11216,8 @@ function OwnerOnlyGuard({ children }: { children: ReactNode }) {
 }
 
 function AdminGuard({ children }: { children: ReactNode }) {
-  const { isLoaded, isSignedIn } = useUnifiedAuth();
+  const { isLoaded, isSignedIn, clearLocalSession } = useUnifiedAuth();
+  const { language } = useLanguage();
   const staffAccessQuery = useGetStaffAccess({
     query: {
       queryKey: getGetStaffAccessQueryKey(),
@@ -10866,20 +11228,23 @@ function AdminGuard({ children }: { children: ReactNode }) {
       staleTime: 0,
     },
   });
-  if (!isLoaded) return <PageLoader label="جاري التحقق من صلاحية الدخول" />;
-  if (!isSignedIn) return <NotFound />;
-  if (staffAccessQuery.isLoading) return <PageLoader label="جاري التحقق من صلاحية الدخول" />;
-  if (staffAccessQuery.isError) {
-    const status = (staffAccessQuery.error as { status?: number }).status;
-    if (status === 403) return <AdminAccessDenied />;
-    if (status === 401) {
-      try {
-        localStorage.removeItem('local_admin_session');
-        localStorage.removeItem('staff_token');
-        localStorage.removeItem('local_staff_role');
-      } catch {}
-      return <Redirect to={STAFF_PORTAL_PATH} />;
+  const errorStatus = staffAccessQuery.isError
+    ? (staffAccessQuery.error as { status?: number })?.status
+    : undefined;
+
+  useEffect(() => {
+    if (errorStatus === 401 && isSignedIn) {
+      clearLocalSession?.();
     }
+  }, [errorStatus, isSignedIn, clearLocalSession]);
+
+  const loaderLabel = language === 'ar' ? 'جاري التحقق من صلاحية الدخول' : 'Verifying access...';
+  if (!isLoaded) return <PageLoader label={loaderLabel} />;
+  if (!isSignedIn) return <Redirect to={STAFF_PORTAL_PATH} />;
+  if (staffAccessQuery.isLoading) return <PageLoader label={loaderLabel} />;
+  if (staffAccessQuery.isError) {
+    if (errorStatus === 403) return <AdminAccessDenied />;
+    if (errorStatus === 401) return <PageLoader label={loaderLabel} />;
     return <QueryError retry={() => staffAccessQuery.refetch()} />;
   }
   if (isClerkEnabled && staffAccessQuery.data?.setupAvailable) return <OwnerSetupPage />;
@@ -10942,20 +11307,24 @@ function UnifiedAuthProvider({ children }: { children: ReactNode }) {
     }
   });
 
-  const signOut = async (options?: { redirectUrl?: string }) => {
+  const clearLocalSession = () => {
     try {
       localStorage.removeItem('local_admin_session');
       localStorage.removeItem('staff_token');
       localStorage.removeItem('local_staff_role');
       localStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
     } catch {}
+    queryClient.clear();
+    setIsSignedIn(false);
+  };
+
+  const signOut = async (options?: { redirectUrl?: string }) => {
+    clearLocalSession();
     try {
       await fetch('/api/staff/logout', { method: 'POST', credentials: 'include' });
     } catch {
       // ignore
     }
-    queryClient.clear();
-    setIsSignedIn(false);
     setLocation(options?.redirectUrl ? stripBase(options.redirectUrl) : '/');
   };
 
@@ -10965,9 +11334,9 @@ function UnifiedAuthProvider({ children }: { children: ReactNode }) {
     role: 'owner' | 'staff' = 'owner',
     botMeta?: BotProtectionPayload,
   ) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 12000);
       const res = await fetch('/api/staff/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -10975,7 +11344,6 @@ function UnifiedAuthProvider({ children }: { children: ReactNode }) {
         signal: controller.signal,
         body: JSON.stringify({ password, username, role, ...(botMeta || {}) }),
       });
-      clearTimeout(timeoutId);
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         try {
@@ -11005,11 +11373,13 @@ function UnifiedAuthProvider({ children }: { children: ReactNode }) {
           ? 'استغرق الاتصال بالخادم وقتاً أطول من المعتاد. يرجى إعادة المحاولة.'
           : 'تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى',
       };
+    } finally {
+      clearTimeout(timeoutId);
     }
   };
 
   const value = useMemo(
-    () => ({ isLoaded: true, isSignedIn, signOut, signIn }),
+    () => ({ isLoaded: true, isSignedIn, signOut, clearLocalSession, signIn }),
     [isSignedIn],
   );
 

@@ -21,7 +21,7 @@ const clerkAppearance = {
   options: {
     logoPlacement: 'inside' as const,
     logoLinkUrl: basePath || '/',
-    logoImageUrl: `${window.location.origin}${basePath}/logo.svg`,
+    logoImageUrl: `${typeof window !== 'undefined' ? window.location.origin : ''}${basePath}/logo.svg`,
   },
   variables: {
     colorPrimary: 'hsl(164 31% 18%)',
@@ -70,6 +70,9 @@ function ClerkBridge({ children }: { children: ReactNode }) {
   const { signOut } = useClerk();
 
   const handleSignOut = async (options?: { redirectUrl?: string }) => {
+    try {
+      localStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
+    } catch {}
     await signOut({ redirectUrl: options?.redirectUrl || basePath || '/' });
   };
 

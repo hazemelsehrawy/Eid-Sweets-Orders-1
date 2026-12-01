@@ -915,17 +915,17 @@ describe("Collected Order Override Password Protection", () => {
     expect(bulkBlockedUnconfigured.status).toBe(403);
     expect(bulkBlockedUnconfigured.body.code).toBe("OVERRIDE_NOT_CONFIGURED");
 
-    // 5. Owner sets a 4-digit PIN (short <4 rejected with 400)
+    // 5. Owner sets a 6-char PIN (short <6 rejected with 400)
     const shortPin = await request(app)
       .put("/staff/override-password")
       .set("x-staff-session", ownerToken)
-      .send({ newPassword: "12" });
+      .send({ newPassword: "1234" });
     expect(shortPin.status).toBe(400);
 
     const setPin = await request(app)
       .put("/staff/override-password")
       .set("x-staff-session", ownerToken)
-      .send({ newPassword: "4829" });
+      .send({ newPassword: "482910" });
     expect(setPin.status).toBe(200);
     expect(setPin.body.isConfigured).toBe(true);
 
@@ -940,7 +940,7 @@ describe("Collected Order Override Password Protection", () => {
     const wrongPwdRes = await request(app)
       .patch(`/orders/${order1Res.body.id}`)
       .set("x-staff-session", staffToken)
-      .send({ status: "rejected", overridePassword: "0000" });
+      .send({ status: "rejected", overridePassword: "000000" });
     expect(wrongPwdRes.status).toBe(403);
     expect(wrongPwdRes.body.code).toBe("OVERRIDE_PASSWORD_INVALID");
 
@@ -950,7 +950,7 @@ describe("Collected Order Override Password Protection", () => {
       .set("x-staff-session", staffToken)
       .send({
         status: "rejected",
-        overridePassword: "4829",
+        overridePassword: "482910",
         overrideReason: "العميل استرد العلبة",
       });
     expect(validOverrideRes.status).toBe(200);
@@ -969,13 +969,13 @@ describe("Collected Order Override Password Protection", () => {
     const rotatePinRes = await request(app)
       .put("/staff/override-password")
       .set("x-staff-session", ownerToken)
-      .send({ newPassword: "9911" });
+      .send({ newPassword: "991122" });
     expect(rotatePinRes.status).toBe(200);
 
     const oldPinBulk = await request(app)
       .post("/orders/bulk-status")
       .set("x-staff-session", staffToken)
-      .send({ orderIds: [order2Res.body.id], status: "ready", overridePassword: "4829" });
+      .send({ orderIds: [order2Res.body.id], status: "ready", overridePassword: "482910" });
     expect(oldPinBulk.status).toBe(403);
     expect(oldPinBulk.body.code).toBe("OVERRIDE_PASSWORD_INVALID");
 
@@ -985,7 +985,7 @@ describe("Collected Order Override Password Protection", () => {
       .send({
         orderIds: [order2Res.body.id],
         status: "ready",
-        overridePassword: "9911",
+        overridePassword: "991122",
         overrideReason: "تعديل جماعي",
       });
     expect(newPinBulk.status).toBe(200);

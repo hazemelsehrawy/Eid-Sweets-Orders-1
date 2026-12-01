@@ -148,13 +148,25 @@ export function WhatsAppBroadcastModal({
     try {
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (saved) {
-        return new Set(JSON.parse(saved));
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return new Set(parsed.filter((item): item is string => typeof item === 'string' && item.trim() !== ''));
+        }
       }
     } catch {}
     return new Set();
   });
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    };
+  }, []);
 
   // Sync sent phones to localStorage
   useEffect(() => {
@@ -177,13 +189,6 @@ export function WhatsAppBroadcastModal({
     refetchOnMount: 'always',
     staleTime: 0,
   });
-
-  // Ensure list always reflects latest orders whenever modal opens
-  useEffect(() => {
-    if (isOpen) {
-      refetch();
-    }
-  }, [isOpen, refetch]);
 
   // Close modal on Escape key
   useEffect(() => {
@@ -284,17 +289,21 @@ export function WhatsAppBroadcastModal({
   };
 
   const handleSendToCustomer = (customer: CustomerSummary) => {
+    const rawNormalized = customer.normalizedPhone || normalizeWhatsAppNumber(customer.phoneNumber);
+    const digits = rawNormalized.replace(/\D/g, '');
+    if (!digits) return;
+
     const text = compileMessage(message, customer);
-    const normalized = customer.normalizedPhone || normalizeWhatsAppNumber(customer.phoneNumber);
-    const url = `https://wa.me/${normalized}?text=${encodeURIComponent(text)}`;
+    const url = `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
 
     window.open(url, '_blank', 'noopener,noreferrer');
 
-    // Mark as sent
+    // Mark as sent using non-empty identifiers only
     setSentPhones((prev) => {
       const next = new Set(prev);
-      next.add(customer.normalizedPhone);
-      next.add(customer.phoneNumber);
+      if (customer.normalizedPhone) next.add(customer.normalizedPhone);
+      if (customer.phoneNumber) next.add(customer.phoneNumber);
+      next.add(digits);
       return next;
     });
   };
@@ -310,7 +319,8 @@ export function WhatsAppBroadcastModal({
     const current = message;
     const updated = current.substring(0, start) + tag + current.substring(end);
     setMessage(updated);
-    setTimeout(() => {
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = window.setTimeout(() => {
       el.focus();
       el.setSelectionRange(start + tag.length, start + tag.length);
     }, 0);
@@ -329,16 +339,21 @@ export function WhatsAppBroadcastModal({
     }
   };
 
-  const handleCopyAllNumbers = () => {
+  const handleCopyAllNumbers = async () => {
     const numbersList = selectedCustomers
-      .map((c) => c.normalizedPhone || normalizeWhatsAppNumber(c.phoneNumber))
+      .map((c) => (c.normalizedPhone || normalizeWhatsAppNumber(c.phoneNumber)).replace(/\D/g, ''))
       .filter(Boolean)
       .join(', ');
 
     if (!numbersList) return;
-    navigator.clipboard.writeText(numbersList);
-    setCopiedNumbers(true);
-    setTimeout(() => setCopiedNumbers(false), 2000);
+    try {
+      await navigator.clipboard.writeText(numbersList);
+      setCopiedNumbers(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedNumbers(false), 2000);
+    } catch {
+      // Clipboard unavailable in insecure context or denied permission
+    }
   };
 
   if (!isOpen) return null;
@@ -379,6 +394,7 @@ export function WhatsAppBroadcastModal({
           <button
             type="button"
             data-testid="button-close-whatsapp-modal"
+            aria-label={language === 'ar' ? 'إغلاق' : 'Close'}
             onClick={onClose}
             className="grid size-9 place-items-center rounded-xl border border-border text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
           >

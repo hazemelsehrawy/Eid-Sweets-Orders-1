@@ -27,6 +27,7 @@ import {
   checkDistributedRateLimit,
   extractClientIp,
   sensitiveRateLimitMiddleware,
+  shouldEnforceInCurrentRequest,
 } from "../lib/ratelimit";
 import {
   issueFormToken,
@@ -66,8 +67,8 @@ import {
   setOverridePassword,
   clearOverridePassword,
   verifyCollectedOrderOverride,
+  preserveOverrideAuditLines,
   appendOverrideAuditNote,
-  overrideRateLimits,
   OverrideValidationError,
 } from "../services/shop-settings.service";
 
@@ -184,17 +185,25 @@ async function assertCollectedOrderOverride(
   if (authUser && isOwner(authUser)) {
     return;
   }
-  const key = `${getClientIp(req)}:${authUser?.id || "anon"}`;
-  if (!checkRateLimit(overrideRateLimits, key, 10, 5 * 60 * 1000)) {
-    throw new OverrideRateLimitError(
-      "محاولات كثيرة لكلمة مرور التعديل. يرجى الانتظار بضع دقائق.",
+  if (shouldEnforceInCurrentRequest(req)) {
+    const userLimit = await checkDistributedRateLimit(
+      "sensitive",
+      `override:user:${authUser?.id || "anon"}`,
     );
+    const ipLimit = await checkDistributedRateLimit(
+      "sensitive",
+      `override:ip:${extractClientIp(req)}`,
+    );
+    if (!userLimit.success || !ipLimit.success) {
+      throw new OverrideRateLimitError(
+        "محاولات كثيرة لكلمة مرور التعديل. يرجى الانتظار بضع دقائق.",
+      );
+    }
   }
   const check = await verifyCollectedOrderOverride(overridePassword, txExecutor);
   if (!check.ok) {
     throw new OverrideForbiddenError(check.error, check.code);
   }
-  overrideRateLimits.delete(key);
 }
 
 const toOrderItem = (
@@ -214,6 +223,9 @@ const toOrderItem = (
 
 let nextFallbackOrderId = fallbackOrders.length;
 
+const USERNAME_ALLOWLIST_REGEX = /^[a-zA-Z0-9._\u0600-\u06FF-]+$/;
+const DUMMY_PASSWORD_HASH = hashPassword("eid-sweets-constant-time-dummy-password-2026");
+
 const StaffLoginBodySchema = z.object({
   username: z.string().trim().min(1, "اسم المستخدم مطلوب").max(160),
   password: z.string().min(1, "كلمة المرور مطلوبة").max(128),
@@ -227,8 +239,17 @@ const StaffRegisterBodySchema = z.object({
     .trim()
     .min(3, "اسم المستخدم يجب أن يكون 3 أحرف على الأقل")
     .max(64)
-    .refine((v) => !/\s/.test(v), "اسم المستخدم يجب ألا يحتوي على مسافات"),
-  email: z.string().trim().max(160).optional(),
+    .refine((v) => !/\s/.test(v), "اسم المستخدم يجب ألا يحتوي على مسافات")
+    .refine(
+      (v) => USERNAME_ALLOWLIST_REGEX.test(v),
+      "اسم المستخدم يمكن أن يحتوي على حروف وأرقام و . _ - فقط",
+    ),
+  email: z
+    .string()
+    .trim()
+    .max(160)
+    .refine((v) => !v || z.string().email().safeParse(v).success, "البريد الإلكتروني غير صالح")
+    .optional(),
   password: z.string().min(6, "كلمة المرور يجب أن تكون 6 أحرف على الأقل").max(128),
 });
 
@@ -245,6 +266,10 @@ const UpdateStaffCredentialsBodySchema = z
       .min(3, "اسم المستخدم يجب أن يكون 3 أحرف على الأقل")
       .max(64)
       .refine((v) => !/\s/.test(v), "اسم المستخدم يجب ألا يحتوي على مسافات")
+      .refine(
+        (v) => USERNAME_ALLOWLIST_REGEX.test(v),
+        "اسم المستخدم يمكن أن يحتوي على حروف وأرقام و . _ - فقط",
+      )
       .optional(),
     newPassword: z
       .string()
@@ -255,6 +280,49 @@ const UpdateStaffCredentialsBodySchema = z
   .refine((d) => d.username !== undefined || d.newPassword !== undefined, {
     message: "يرجى إدخال اسم مستخدم جديد أو كلمة مرور جديدة",
   });
+
+const SAFE_DATA_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
+export function isSafeCategoryImageUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith("data:")) {
+    return trimmed.length <= 90_000 && SAFE_DATA_IMAGE_REGEX.test(trimmed);
+  }
+  if (trimmed.length > 2048) return false;
+  if (trimmed.startsWith("/")) return !trimmed.startsWith("//");
+  return /^https?:\/\//i.test(trimmed);
+}
+
+const HardenedImageUrlSchema = z
+  .string()
+  .trim()
+  .refine(isSafeCategoryImageUrl, "رابط أو صيغة الصورة غير صالحة أو حجم الصورة أكبر من الحد المسموح (90 كيلوبايت)");
+
+const HardenedCreateCategoryBody = CreateCategoryBody.extend({
+  name: z.string().trim().min(1, "اسم الصنف مطلوب").max(120),
+  unit: z.enum(["kilo", "half_kilo", "box", "piece"]),
+  pricePerUnit: z.number().finite().min(0).max(999999),
+  stockQuantity: z.number().finite().min(0).max(999999),
+  lowStockThreshold: z.number().finite().min(0).max(999999).optional(),
+  halfKiloPrice: z.number().finite().min(0).max(999999).nullish(),
+  halfKiloStock: z.number().finite().min(0).max(999999).optional(),
+  halfKiloThreshold: z.number().finite().min(0).max(999999).optional(),
+  imageUrl: HardenedImageUrlSchema.nullish(),
+});
+
+const HardenedUpdateCategoryBody = UpdateCategoryBody.extend({
+  name: z.string().trim().min(1, "اسم الصنف مطلوب").max(120).optional(),
+  unit: z.enum(["kilo", "half_kilo", "box", "piece"]).optional(),
+  pricePerUnit: z.number().finite().min(0).max(999999).optional(),
+  stockQuantity: z.number().finite().min(0).max(999999).optional(),
+  lowStockThreshold: z.number().finite().min(0).max(999999).optional(),
+  halfKiloPrice: z.number().finite().min(0).max(999999).nullish(),
+  halfKiloStock: z.number().finite().min(0).max(999999).optional(),
+  halfKiloThreshold: z.number().finite().min(0).max(999999).optional(),
+  imageUrl: HardenedImageUrlSchema.nullish(),
+  stockDelta: z.number().finite().min(-100000).max(100000).optional(),
+  halfKiloStockDelta: z.number().finite().min(-100000).max(100000).optional(),
+});
 
 const DB_UNAVAILABLE_ERROR = "الخدمة غير متاحة مؤقتاً. يرجى المحاولة مرة أخرى بعد قليل.";
 
@@ -443,6 +511,15 @@ router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, r
     const selectedRole = role === "staff" ? "staff" : "owner";
     const normalizedLogin = trimmedUsername.toLowerCase();
 
+    if (shouldEnforceInCurrentRequest(req)) {
+      const userRate = await checkDistributedRateLimit("sensitive", `login-user:${normalizedLogin}`);
+      if (!userRate.success) {
+        applyRateLimitHeaders(res, userRate);
+        res.status(429).json({ error: "محاولات تسجيل دخول كثيرة جداً لهذا الحساب. يرجى الانتظار بضع دقائق." });
+        return;
+      }
+    }
+
     let targetUser: any = null;
     if (process.env.DATABASE_URL) {
       try {
@@ -461,15 +538,17 @@ router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, r
           .limit(1);
         if (rows.length > 0) targetUser = rows[0];
       } catch (err) {
-        if (process.env.NODE_ENV === "test" || process.env.VITEST) {
-          targetUser = fallbackUsers.find(
-            (u) =>
-              u.role === selectedRole &&
-              (u.username.toLowerCase() === normalizedLogin ||
-                (u.email && u.email.toLowerCase() === normalizedLogin)),
-          );
-        }
         console.error("Login DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
+        targetUser = fallbackUsers.find(
+          (u) =>
+            u.role === selectedRole &&
+            (u.username.toLowerCase() === normalizedLogin ||
+              (u.email && u.email.toLowerCase() === normalizedLogin)),
+        );
       }
     } else {
       targetUser = fallbackUsers.find(
@@ -481,6 +560,7 @@ router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, r
     }
 
     if (!targetUser) {
+      verifyPassword(password, DUMMY_PASSWORD_HASH);
       res.status(401).json({ error: "اسم المستخدم أو كلمة المرور غير صحيحة" });
       return;
     }
@@ -569,13 +649,24 @@ router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (
 
     if (process.env.DATABASE_URL) {
       try {
+        const [{ count: pendingCount }] = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(usersTable)
+          .where(eq(usersTable.status, "pending"));
+        if ((pendingCount ?? 0) >= 50) {
+          res.status(429).json({
+            error: "تم الوصول للحد الأقصى لطلبات الانضمام المعلقة حالياً. يرجى التواصل مع مالك المحل.",
+          });
+          return;
+        }
+
         const existing = await db
           .select({ id: usersTable.id })
           .from(usersTable)
           .where(sql`LOWER(${usersTable.username}) = LOWER(${cleanUsername})`)
           .limit(1);
         if (existing.length > 0) {
-          res.status(400).json({ error: "اسم المستخدم مسجل مسبقاً" });
+          res.status(409).json({ error: "اسم المستخدم مسجل مسبقاً" });
           return;
         }
 
@@ -596,7 +687,11 @@ router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (
           message: "تم إرسال طلب الانضمام بنجاح وهو بانتظار موافقة مدير المحل",
         });
         return;
-      } catch (err) {
+      } catch (err: any) {
+        if (err?.code === "23505" || err?.cause?.code === "23505") {
+          res.status(409).json({ error: "اسم المستخدم مسجل مسبقاً" });
+          return;
+        }
         console.error("Register DB error:", err);
         if (!isMemoryFallbackAllowed()) {
           sendDbUnavailable(res);
@@ -605,9 +700,16 @@ router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (
       }
     }
 
+    if (fallbackUsers.filter((u) => u.status === "pending").length >= 50) {
+      res.status(429).json({
+        error: "تم الوصول للحد الأقصى لطلبات الانضمام المعلقة حالياً. يرجى التواصل مع مالك المحل.",
+      });
+      return;
+    }
+
     const existingMem = fallbackUsers.find((u) => u.username.toLowerCase() === cleanUsername.toLowerCase());
     if (existingMem) {
-      res.status(400).json({ error: "اسم المستخدم مسجل مسبقاً" });
+      res.status(409).json({ error: "اسم المستخدم مسجل مسبقاً" });
       return;
     }
 
@@ -657,7 +759,14 @@ router.post("/staff/change-password", sensitiveRateLimitMiddleware("change-passw
       try {
         const rows = await db.select().from(usersTable).where(eq(usersTable.id, userIdNum)).limit(1);
         if (rows.length > 0) targetUser = rows[0];
-      } catch {}
+      } catch (err) {
+        console.error("Change password DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
+        targetUser = fallbackUsers.find((u) => u.id === userIdNum);
+      }
     } else {
       targetUser = fallbackUsers.find((u) => u.id === userIdNum);
     }
@@ -724,18 +833,22 @@ router.post("/staff/logout", async (req, res) => {
       }
     }
   } catch {}
-  res.clearCookie("staff_session", { path: "/" });
+  res.clearCookie("staff_session", {
+    httpOnly: true,
+    sameSite: "strict",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+  });
   res.json({ success: true });
 });
 
 router.get("/staff/users", requireOwner(), async (_req, res, next) => {
   try {
     await ensureDefaultOwner();
-    let members: any[] = [];
     if (process.env.DATABASE_URL) {
       try {
         const dbUsers = await db.select().from(usersTable).orderBy(asc(usersTable.id));
-        members = dbUsers.map((u) => ({
+        const members = dbUsers.map((u) => ({
           userId: String(u.id),
           name: u.fullName,
           email: u.email || `${u.username}@local`,
@@ -745,27 +858,37 @@ router.get("/staff/users", requireOwner(), async (_req, res, next) => {
           staffAccess: u.staffAccess,
           permissions: (u.permissions || []) as StaffPermission[],
         }));
+        res.json(members);
+        return;
       } catch (err) {
         console.error("List users DB error:", err);
+        if (!isMemoryFallbackAllowed()) {
+          sendDbUnavailable(res);
+          return;
+        }
       }
     }
 
-    if (members.length === 0) {
-      members = fallbackUsers.map((u) => ({
-        userId: String(u.id),
-        name: u.fullName,
-        email: u.email || `${u.username}@local`,
-        username: u.username,
-        role: u.role,
-        status: u.status,
-        staffAccess: u.staffAccess,
-        permissions: u.permissions,
-      }));
-    }
+    const members = fallbackUsers.map((u) => ({
+      userId: String(u.id),
+      name: u.fullName,
+      email: u.email || `${u.username}@local`,
+      username: u.username,
+      role: u.role,
+      status: u.status,
+      staffAccess: u.staffAccess,
+      permissions: u.permissions,
+    }));
     res.json(members);
   } catch (error) {
     next(error);
   }
+});
+
+const PatchStaffUserBodySchema = z.object({
+  staffAccess: z.boolean().optional(),
+  permissions: z.array(z.string()).optional(),
+  status: z.enum(["pending", "approved", "rejected"]).optional(),
 });
 
 // INJ-03: Validate staff user update
@@ -776,7 +899,12 @@ router.patch("/staff/users/:userId", requireOwner(), async (req, res, next) => {
       res.status(400).json({ error: "معرف الموظف غير صالح" });
       return;
     }
-    const { staffAccess, permissions, status } = req.body || {};
+    const parsedPatch = PatchStaffUserBodySchema.safeParse(req.body || {});
+    if (!parsedPatch.success) {
+      res.status(400).json({ error: "بيانات تحديث الصلاحيات غير صالحة" });
+      return;
+    }
+    const { staffAccess, permissions, status } = parsedPatch.data;
 
     let target: any = null;
     if (process.env.DATABASE_URL) {
@@ -796,11 +924,23 @@ router.patch("/staff/users/:userId", requireOwner(), async (req, res, next) => {
       return;
     }
 
-    const nextStatus = status || (staffAccess ? "approved" : staffAccess === false ? "rejected" : target.status);
-    const nextAccess = staffAccess !== undefined ? Boolean(staffAccess) : nextStatus === "approved";
+    const nextStatus =
+      status || (staffAccess === true ? "approved" : staffAccess === false ? "rejected" : target.status);
+    const nextAccess =
+      nextStatus === "approved" && (staffAccess !== undefined ? Boolean(staffAccess) : true);
+    const previousPermissions = ((target.permissions || []) as StaffPermission[]).filter((p) => p !== "team");
     const nextPermissions = Array.isArray(permissions)
-      ? permissions.filter((p) => STAFF_PERMISSIONS.includes(p) && p !== "team")
-      : ((target.permissions || []) as StaffPermission[]).filter((p) => p !== "team");
+      ? Array.from(
+          new Set(
+            permissions.filter(
+              (p): p is StaffPermission => STAFF_PERMISSIONS.includes(p as StaffPermission) && p !== "team",
+            ),
+          ),
+        )
+      : previousPermissions;
+
+    const permissionsRemoved = previousPermissions.some((p) => !nextPermissions.includes(p));
+    const shouldRevokeSession = !nextAccess || nextStatus !== "approved" || permissionsRemoved;
 
     if (!nextAccess) {
       await forceCloseActiveShiftIfAny(String(userIdNum), "تم إغلاق الوردية تلقائياً عند تعطيل الحساب");
@@ -814,6 +954,9 @@ router.patch("/staff/users/:userId", requireOwner(), async (req, res, next) => {
           staffAccess: nextAccess,
           status: nextStatus,
           permissions: nextPermissions,
+          ...(shouldRevokeSession
+            ? { tokenVersion: sql`COALESCE(${usersTable.tokenVersion}, 1) + 1` }
+            : {}),
           updatedAt: new Date(),
         })
         .where(eq(usersTable.id, userIdNum))
@@ -823,6 +966,9 @@ router.patch("/staff/users/:userId", requireOwner(), async (req, res, next) => {
       target.staffAccess = nextAccess;
       target.status = nextStatus;
       target.permissions = nextPermissions;
+      if (shouldRevokeSession) {
+        target.tokenVersion = (target.tokenVersion ?? 1) + 1;
+      }
       updated = target;
     }
 
@@ -945,12 +1091,20 @@ router.patch(
           patchValues.tokenVersion = sql`${usersTable.tokenVersion} + 1`;
         }
 
-        const [dbUpdated] = await db
-          .update(usersTable)
-          .set(patchValues)
-          .where(eq(usersTable.id, userIdNum))
-          .returning();
-        updated = dbUpdated;
+        try {
+          const [dbUpdated] = await db
+            .update(usersTable)
+            .set(patchValues)
+            .where(eq(usersTable.id, userIdNum))
+            .returning();
+          updated = dbUpdated;
+        } catch (dbErr: any) {
+          if (dbErr?.code === "23505" || dbErr?.cause?.code === "23505") {
+            res.status(409).json({ error: "اسم المستخدم مستخدم بالفعل لحساب آخر" });
+            return;
+          }
+          throw dbErr;
+        }
       } else {
         if (nextUsername !== undefined) target.username = nextUsername;
         if (nextPasswordHash !== undefined) {
@@ -1030,28 +1184,38 @@ router.get("/staff/override-password", requireOwner(), async (_req, res, next) =
   }
 });
 
-router.put("/staff/override-password", requireOwner(), async (req, res, next) => {
-  try {
-    const newPassword = req.body?.newPassword;
-    const status = await setOverridePassword(typeof newPassword === "string" ? newPassword : "");
-    res.json({ success: true, ...status });
-  } catch (error) {
-    if (error instanceof OverrideValidationError) {
-      res.status(400).json({ error: error.message });
-      return;
+router.put(
+  "/staff/override-password",
+  requireOwner(),
+  sensitiveRateLimitMiddleware("override-config"),
+  async (req, res, next) => {
+    try {
+      const newPassword = req.body?.newPassword;
+      const status = await setOverridePassword(typeof newPassword === "string" ? newPassword : "");
+      res.json({ success: true, ...status });
+    } catch (error) {
+      if (error instanceof OverrideValidationError) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      next(error);
     }
-    next(error);
-  }
-});
+  },
+);
 
-router.delete("/staff/override-password", requireOwner(), async (_req, res, next) => {
-  try {
-    const status = await clearOverridePassword();
-    res.json({ success: true, ...status });
-  } catch (error) {
-    next(error);
-  }
-});
+router.delete(
+  "/staff/override-password",
+  requireOwner(),
+  sensitiveRateLimitMiddleware("override-config"),
+  async (_req, res, next) => {
+    try {
+      const status = await clearOverridePassword();
+      res.json({ success: true, ...status });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 /* ========================================================================== */
 /* CATEGORIES ENDPOINTS                                                       */
@@ -1120,8 +1284,13 @@ router.get("/categories", async (req, res, next) => {
 // SEC-10: Restrict category mutations to inventory permission
 router.post("/categories", requirePermission("inventory"), async (req, res, next) => {
   try {
-    const input = CreateCategoryBody.parse(req.body);
-    const imageUrl = input.imageUrl || getDefaultSweetImage(input.name);
+    const parsedCat = HardenedCreateCategoryBody.safeParse(req.body);
+    if (!parsedCat.success) {
+      res.status(400).json({ error: parsedCat.error.issues[0]?.message || "بيانات الصنف غير صالحة" });
+      return;
+    }
+    const input = parsedCat.data;
+    const imageUrl = input.imageUrl ? input.imageUrl : getDefaultSweetImage(input.name);
 
     if (process.env.DATABASE_URL) {
       try {
@@ -1180,22 +1349,40 @@ router.patch("/categories/:categoryId", requirePermission("inventory"), async (r
       res.status(400).json({ error: "معرف الصنف غير صالح" });
       return;
     }
-    const input = UpdateCategoryBody.parse(req.body);
+    const parsedPatch = HardenedUpdateCategoryBody.safeParse(req.body);
+    if (!parsedPatch.success) {
+      res.status(400).json({ error: parsedPatch.error.issues[0]?.message || "بيانات تحديث الصنف غير صالحة" });
+      return;
+    }
+    const input = parsedPatch.data;
+
+    const updateData: Record<string, any> = {};
+    if (input.name !== undefined) updateData.name = input.name;
+    if (input.unit !== undefined) updateData.unit = input.unit;
+    if (input.pricePerUnit !== undefined) updateData.pricePerUnit = String(input.pricePerUnit);
+    if (input.stockDelta !== undefined) {
+      updateData.stockQuantity = sql`GREATEST(0, COALESCE(${categoriesTable.stockQuantity}::numeric, 0) + ${input.stockDelta})::numeric(10,2)`;
+    } else if (input.stockQuantity !== undefined) {
+      updateData.stockQuantity = String(input.stockQuantity);
+    }
+    if (input.lowStockThreshold !== undefined) updateData.lowStockThreshold = String(input.lowStockThreshold);
+    if (input.halfKiloPrice !== undefined) updateData.halfKiloPrice = input.halfKiloPrice !== null ? String(input.halfKiloPrice) : null;
+    if (input.halfKiloStockDelta !== undefined) {
+      updateData.halfKiloStock = sql`GREATEST(0, COALESCE(${categoriesTable.halfKiloStock}::numeric, 0) + ${input.halfKiloStockDelta})::numeric(10,2)`;
+    } else if (input.halfKiloStock !== undefined) {
+      updateData.halfKiloStock = String(input.halfKiloStock);
+    }
+    if (input.halfKiloThreshold !== undefined) updateData.halfKiloThreshold = String(input.halfKiloThreshold);
+    if (input.imageUrl !== undefined) updateData.imageUrl = input.imageUrl ? input.imageUrl : null;
+    if (input.isActive !== undefined) updateData.isActive = input.isActive;
+
+    if (Object.keys(updateData).length === 0) {
+      res.status(400).json({ error: "لا توجد حقول صالحة للتحديث" });
+      return;
+    }
 
     if (process.env.DATABASE_URL) {
       try {
-        const updateData: Record<string, any> = {};
-        if (input.name !== undefined) updateData.name = input.name;
-        if (input.unit !== undefined) updateData.unit = input.unit;
-        if (input.pricePerUnit !== undefined) updateData.pricePerUnit = String(input.pricePerUnit);
-        if (input.stockQuantity !== undefined) updateData.stockQuantity = String(input.stockQuantity);
-        if (input.lowStockThreshold !== undefined) updateData.lowStockThreshold = String(input.lowStockThreshold);
-        if (input.halfKiloPrice !== undefined) updateData.halfKiloPrice = input.halfKiloPrice !== null ? String(input.halfKiloPrice) : null;
-        if (input.halfKiloStock !== undefined) updateData.halfKiloStock = String(input.halfKiloStock);
-        if (input.halfKiloThreshold !== undefined) updateData.halfKiloThreshold = String(input.halfKiloThreshold);
-        if (input.imageUrl !== undefined) updateData.imageUrl = input.imageUrl;
-        if (input.isActive !== undefined) updateData.isActive = input.isActive;
-
         const [updated] = await db
           .update(categoriesTable)
           .set(updateData)
@@ -1223,7 +1410,17 @@ router.patch("/categories/:categoryId", requirePermission("inventory"), async (r
       res.status(404).json({ error: "الصنف غير موجود" });
       return;
     }
-    Object.assign(cat, input);
+    const { stockDelta, halfKiloStockDelta, ...directFields } = input;
+    Object.assign(cat, {
+      ...directFields,
+      ...(directFields.imageUrl !== undefined ? { imageUrl: directFields.imageUrl || null } : {}),
+    });
+    if (stockDelta !== undefined) {
+      cat.stockQuantity = Math.max(0, Number((cat.stockQuantity + stockDelta).toFixed(2)));
+    }
+    if (halfKiloStockDelta !== undefined) {
+      cat.halfKiloStock = Math.max(0, Number(((cat.halfKiloStock ?? 0) + halfKiloStockDelta).toFixed(2)));
+    }
     res.json(cat);
   } catch (error) {
     next(error);
@@ -2256,11 +2453,9 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
   try {
     const { orderIds, status } = BulkUpdateOrderStatusBody.parse(req.body);
     const { overridePassword, overrideReason } = extractOverrideInputs(req);
-    const authUser = await getAuthenticatedUser(req);
-    const activeShift =
-      status === "delivered" && authUser
-        ? await getActiveShiftRecord(String(authUser.id))
-        : null;
+    const authUser = ((req as any).staffUser ?? (await getAuthenticatedUser(req))) as Awaited<
+      ReturnType<typeof getAuthenticatedUser>
+    >;
 
     if (!Array.isArray(orderIds) || orderIds.length === 0) {
       res.status(400).json({ error: "orderIds must be a non-empty array" });
@@ -2280,6 +2475,10 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
       try {
         await ensureDatabaseSchema();
         const updatedCount = await db.transaction(async (tx) => {
+          const activeShift =
+            status === "delivered" && authUser
+              ? await getActiveShiftRecord(String(authUser.id), tx)
+              : null;
           // Lock targeted orders in ascending order to prevent deadlocks
           const sortedIds = [...orderIds].sort((a, b) => a - b);
           const existingOrders = await tx
@@ -2494,13 +2693,15 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
 
     let updatedCount = 0;
     const nowIso = new Date().toISOString();
+    const memActiveShift =
+      status === "delivered" && authUser ? await getActiveShiftRecord(String(authUser.id)) : null;
     for (const order of targetedFallback) {
       const prevStatus = order.status;
       order.status = status;
       if (status === "delivered" && prevStatus !== "delivered") {
         order.deliveredByUserId = authUser ? String(authUser.id) : null;
         order.deliveredAt = nowIso;
-        order.shiftId = activeShift?.id ?? null;
+        order.shiftId = memActiveShift?.id ?? null;
         order.depositAmount = order.totalPrice;
         order.remainingBalance = 0;
         order.paymentStatus = "paid";
@@ -2559,13 +2760,11 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
     }
     const input = HardenedUpdateOrderBody.parse(req.body);
     const { overridePassword, overrideReason } = extractOverrideInputs(req);
-    const authUser = await getAuthenticatedUser(req);
+    const authUser = ((req as any).staffUser ?? (await getAuthenticatedUser(req))) as Awaited<
+      ReturnType<typeof getAuthenticatedUser>
+    >;
     const actorLabel = authUser?.username || authUser?.firstName || "staff";
     const nonOwnerActor = !authUser || !isOwner(authUser);
-    const activeShift =
-      input.status === "delivered" && authUser
-        ? await getActiveShiftRecord(String(authUser.id))
-        : null;
     const shiftIdsToRecalc = new Set<number>();
 
     if (process.env.DATABASE_URL) {
@@ -2580,6 +2779,10 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
         if (input.status !== undefined) orderPatch.status = input.status;
 
         const updated = await db.transaction(async (tx) => {
+          const activeShift =
+            input.status === "delivered" && authUser
+              ? await getActiveShiftRecord(String(authUser.id), tx)
+              : null;
           // INV-02: Lock order with FOR UPDATE
           const [existingOrder] = await tx
             .select()
@@ -2609,10 +2812,14 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
             }
           }
 
+          if (nonOwnerActor && orderPatch.notes !== undefined) {
+            orderPatch.notes = preserveOverrideAuditLines(existingOrder.notes, orderPatch.notes);
+          }
+
           if (existingOrder.status === "delivered" && nonOwnerActor) {
             await assertCollectedOrderOverride(req, authUser, overridePassword, tx);
             orderPatch.notes = appendOverrideAuditNote(
-              orderPatch.notes ?? existingOrder.notes,
+              orderPatch.notes !== undefined ? orderPatch.notes : existingOrder.notes,
               actorLabel,
               overrideReason,
             );
@@ -2622,21 +2829,32 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
           if ((input as any).depositAmount !== undefined) {
             const rawDep = parseDepositAmount((input as any).depositAmount);
             const dep = Math.min(total, rawDep);
+            const rem = Math.max(0, total - dep);
             orderPatch.depositAmount = dep.toFixed(2);
-            const rem = (input as any).remainingBalance !== undefined
-              ? parseDepositAmount((input as any).remainingBalance)
-              : Math.max(0, total - dep);
             orderPatch.remainingBalance = rem.toFixed(2);
-            if (!(input as any).paymentStatus) {
-              orderPatch.paymentStatus = rem <= 0 && total > 0 ? "paid" : dep > 0 ? "partially_paid" : "unpaid";
+            orderPatch.paymentStatus = rem <= 0 && total > 0 ? "paid" : dep > 0 ? "partially_paid" : "unpaid";
+          } else if ((input as any).paymentStatus !== undefined) {
+            const requestedStatus = String((input as any).paymentStatus);
+            if (requestedStatus === "paid") {
+              orderPatch.depositAmount = total.toFixed(2);
+              orderPatch.remainingBalance = "0.00";
+              orderPatch.paymentStatus = "paid";
+            } else if (requestedStatus === "unpaid") {
+              orderPatch.depositAmount = "0.00";
+              orderPatch.remainingBalance = total.toFixed(2);
+              orderPatch.paymentStatus = "unpaid";
+            } else {
+              const currentDep = Math.min(total, numberValue(existingOrder.depositAmount));
+              const currentRem = Math.max(0, total - currentDep);
+              orderPatch.depositAmount = currentDep.toFixed(2);
+              orderPatch.remainingBalance = currentRem.toFixed(2);
+              orderPatch.paymentStatus =
+                currentRem <= 0 && total > 0 ? "paid" : currentDep > 0 ? "partially_paid" : "unpaid";
             }
           }
 
           if ((input as any).paymentMethod !== undefined) {
             orderPatch.paymentMethod = String((input as any).paymentMethod);
-          }
-          if ((input as any).paymentStatus !== undefined) {
-            orderPatch.paymentStatus = String((input as any).paymentStatus);
           }
 
           // Stock management & employee delivery attribution on status transitions
@@ -2877,14 +3095,53 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
     const prevStatus = order.status;
     const prevPaymentMethod = order.paymentMethod;
     const prevShiftId = order.shiftId;
-    Object.assign(order, input);
+    const prevNotes = order.notes;
+    const {
+      depositAmount: rawFallbackDep,
+      remainingBalance: _ignoredFallbackRem,
+      paymentStatus: rawFallbackPayStatus,
+      notes: rawFallbackNotes,
+      ...restFallbackInput
+    } = input as any;
+    Object.assign(order, restFallbackInput);
+    if (rawFallbackNotes !== undefined) {
+      const sanitizedFallbackNotes = sanitizeTextInput(rawFallbackNotes, 500, { allowNewlines: true });
+      order.notes = nonOwnerActor
+        ? preserveOverrideAuditLines(prevNotes, sanitizedFallbackNotes)
+        : sanitizedFallbackNotes;
+    }
+    const memTotal = Number(order.totalPrice) || 0;
+    if (rawFallbackDep !== undefined) {
+      const dep = Math.min(memTotal, parseDepositAmount(rawFallbackDep));
+      const rem = Math.max(0, memTotal - dep);
+      order.depositAmount = Number(dep.toFixed(2));
+      order.remainingBalance = Number(rem.toFixed(2));
+      order.paymentStatus = rem <= 0 && memTotal > 0 ? "paid" : dep > 0 ? "partially_paid" : "unpaid";
+    } else if (rawFallbackPayStatus !== undefined) {
+      if (rawFallbackPayStatus === "paid") {
+        order.depositAmount = Number(memTotal.toFixed(2));
+        order.remainingBalance = 0;
+        order.paymentStatus = "paid";
+      } else if (rawFallbackPayStatus === "unpaid") {
+        order.depositAmount = 0;
+        order.remainingBalance = Number(memTotal.toFixed(2));
+        order.paymentStatus = "unpaid";
+      } else {
+        const dep = Math.min(memTotal, Number(order.depositAmount) || 0);
+        const rem = Math.max(0, memTotal - dep);
+        order.depositAmount = Number(dep.toFixed(2));
+        order.remainingBalance = Number(rem.toFixed(2));
+        order.paymentStatus = rem <= 0 && memTotal > 0 ? "paid" : dep > 0 ? "partially_paid" : "unpaid";
+      }
+    }
     if (prevStatus === "delivered" && nonOwnerActor) {
       order.notes = appendOverrideAuditNote(order.notes, actorLabel, overrideReason);
     }
     if (input.status === "delivered" && prevStatus !== "delivered") {
+      const memActiveShift = authUser ? await getActiveShiftRecord(String(authUser.id)) : null;
       order.deliveredByUserId = authUser ? String(authUser.id) : null;
       order.deliveredAt = new Date().toISOString();
-      order.shiftId = activeShift?.id ?? null;
+      order.shiftId = memActiveShift?.id ?? null;
       const hasExplicitPaymentPatch =
         (input as any).depositAmount !== undefined ||
         (input as any).remainingBalance !== undefined ||
@@ -2923,12 +3180,14 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
 /* DASHBOARD ENDPOINTS (PERF-01 Pushed to PostgreSQL)                         */
 /* ========================================================================== */
 
-router.get("/dashboard/summary", requirePermission("analytics"), async (_req, res, next) => {
+router.get("/dashboard/summary", requirePermission("analytics"), async (_req, res) => {
   try {
+    res.setHeader("Cache-Control", "no-store");
     const summary = await getAggregatedDashboardSummary();
     res.json(summary);
   } catch (error) {
-    next(error);
+    console.error("Dashboard summary error:", error);
+    sendDbUnavailable(res);
   }
 });
 
@@ -2943,11 +3202,16 @@ router.get("/dashboard/analytics", requirePermission("analytics"), async (req, r
   try {
     res.setHeader("Cache-Control", "no-store");
 
-    const orders = await listOrderRecords({ limit: 5000 });
     const timeframe = typeof req.query.timeframe === "string" ? req.query.timeframe : "all";
     const rawDate = typeof req.query.date === "string" ? req.query.date.trim() : "";
     const dateFilter = rawDate ? toDateString(rawDate) : undefined;
     const statusMode = typeof req.query.statusMode === "string" ? req.query.statusMode : "confirmed";
+    const orders = await listOrderRecords({
+      limit: 5000,
+      maxLimit: 5000,
+      ...(dateFilter ? { date: dateFilter } : {}),
+      ...(statusMode === "delivered" ? { status: "delivered" } : {}),
+    });
 
     const todayStr = getLocalTodayString();
     const weekStart = shiftIsoDate(todayStr, -6);
@@ -3115,7 +3379,7 @@ router.get("/dashboard/analytics", requirePermission("analytics"), async (req, r
 router.get("/shifts/me", requirePermission("orders"), async (req, res, next) => {
   try {
     res.setHeader("Cache-Control", "no-store");
-    const user = await getAuthenticatedUser(req);
+    const user = (req as any).staffUser ?? (await getAuthenticatedUser(req));
     if (!user) {
       res.status(401).json({ error: "تسجيل الدخول مطلوب" });
       return;
@@ -3129,7 +3393,7 @@ router.get("/shifts/me", requirePermission("orders"), async (req, res, next) => 
 
 router.post("/shifts/start", requirePermission("orders"), async (req, res, next) => {
   try {
-    const user = await getAuthenticatedUser(req);
+    const user = (req as any).staffUser ?? (await getAuthenticatedUser(req));
     if (!user) {
       res.status(401).json({ error: "تسجيل الدخول مطلوب" });
       return;
@@ -3147,7 +3411,7 @@ router.post("/shifts/start", requirePermission("orders"), async (req, res, next)
 
 router.post("/shifts/end", requirePermission("orders"), async (req, res, next) => {
   try {
-    const user = await getAuthenticatedUser(req);
+    const user = (req as any).staffUser ?? (await getAuthenticatedUser(req));
     if (!user) {
       res.status(401).json({ error: "تسجيل الدخول مطلوب" });
       return;

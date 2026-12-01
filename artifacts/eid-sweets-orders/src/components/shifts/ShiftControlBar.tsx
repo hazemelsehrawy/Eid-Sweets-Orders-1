@@ -135,21 +135,10 @@ export function ShiftHeaderButton({
 
   useEffect(() => {
     if (!activeShift) return;
+    setNowMs(Date.now());
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, [activeShift?.id]);
-
-  useEffect(() => {
-    if (!modalOpen && !closedReceipt) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setModalOpen(false);
-        setClosedReceipt(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modalOpen, closedReceipt]);
 
   const startMutation = useMutation({
     mutationFn: async () => {
@@ -200,6 +189,19 @@ export function ShiftHeaderButton({
     },
   });
 
+  useEffect(() => {
+    if (!modalOpen && !closedReceipt) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (modalOpen && endMutation.isPending) return;
+        setModalOpen(false);
+        setClosedReceipt(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modalOpen, closedReceipt, endMutation.isPending]);
+
   if (shiftQuery.isLoading) {
     return null;
   }
@@ -229,8 +231,13 @@ export function ShiftHeaderButton({
           type="button"
           data-testid="button-start-shift"
           disabled={startMutation.isPending}
+          title={startMutation.isError ? (startMutation.error as Error).message : undefined}
           onClick={() => startMutation.mutate()}
-          className="inline-flex shrink-0 items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-xl border border-amber-600/35 bg-amber-500/15 px-2 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs font-bold text-amber-900 dark:text-amber-300 hover:bg-amber-500/25 active:scale-95 transition-all disabled:opacity-50"
+          className={`inline-flex shrink-0 items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-xl border px-2 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs font-bold active:scale-95 transition-all disabled:opacity-50 ${
+            startMutation.isError
+              ? 'border-destructive/50 bg-destructive/15 text-destructive hover:bg-destructive/20'
+              : 'border-amber-600/35 bg-amber-500/15 text-amber-900 dark:text-amber-300 hover:bg-amber-500/25'
+          }`}
         >
           {startMutation.isPending ? (
             <Loader2 size={14} className="animate-spin shrink-0" />
@@ -272,9 +279,10 @@ export function ShiftHeaderButton({
               </div>
               <button
                 type="button"
+                disabled={endMutation.isPending}
                 aria-label={t('cancel')}
                 onClick={() => setModalOpen(false)}
-                className="rounded-xl border border-border p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                className="rounded-xl border border-border p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
               >
                 <X size={16} />
               </button>
@@ -453,7 +461,9 @@ export function ShiftReminderBanner({
       <div className="flex items-center gap-2.5 min-w-0">
         <Clock3 size={16} className="text-amber-700 dark:text-amber-400 shrink-0" />
         <p className="font-semibold text-amber-950 dark:text-amber-200">
-          {t('shiftSoftReminder')}
+          {startMutation.isError
+            ? (startMutation.error as Error).message || t('shiftSoftReminder')
+            : t('shiftSoftReminder')}
         </p>
       </div>
       <div className="flex items-center gap-2 shrink-0">

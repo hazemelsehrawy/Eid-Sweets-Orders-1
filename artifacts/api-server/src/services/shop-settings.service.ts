@@ -67,9 +67,9 @@ export async function setOverridePassword(rawPassword: string): Promise<{
   updatedAt: string;
 }> {
   const cleaned = String(rawPassword ?? "").trim();
-  if (cleaned.length < 4 || cleaned.length > 64) {
+  if (cleaned.length < 6 || cleaned.length > 64) {
     throw new OverrideValidationError(
-      "كلمة مرور التعديل يجب أن تكون بين 4 و 64 حرفاً أو رقماً",
+      "كلمة مرور التعديل يجب أن تكون بين 6 و 64 حرفاً أو رقماً",
     );
   }
 
@@ -203,6 +203,33 @@ export async function verifyCollectedOrderOverride(
   }
 
   return { ok: true };
+}
+
+export function preserveOverrideAuditLines(
+  existingNotes: string | null | undefined,
+  nextNotes: string | null | undefined,
+): string {
+  const existingLines = String(existingNotes || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("[تعديل بعد الاستلام ") && line.endsWith("]"));
+
+  const cleanNext = String(nextNotes || "").trim();
+  if (existingLines.length === 0) {
+    return cleanNext;
+  }
+
+  const nextLineSet = new Set(
+    cleanNext
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean),
+  );
+  const missingTags = existingLines.filter((tag) => !nextLineSet.has(tag));
+  if (missingTags.length === 0) {
+    return cleanNext;
+  }
+  return cleanNext ? `${cleanNext}\n${missingTags.join("\n")}` : missingTags.join("\n");
 }
 
 export function appendOverrideAuditNote(

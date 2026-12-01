@@ -7,6 +7,7 @@ import type { DailyEmployeeRevenueRow, EmployeeProfileUser } from '@/components/
 interface PrintableEmployeeDailyReportProps {
   employee: EmployeeProfileUser;
   day: DailyEmployeeRevenueRow;
+  onReady?: () => void;
 }
 
 function formatCairoTime(iso: string | null): string {
@@ -25,12 +26,19 @@ function formatCairoTime(iso: string | null): string {
 export function PrintableEmployeeDailyReport({
   employee,
   day,
+  onReady,
 }: PrintableEmployeeDailyReportProps) {
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
     setMounted(true);
   }, []);
+
+  useEffect(() => {
+    if (!mounted || !onReady) return;
+    const raf = window.requestAnimationFrame(() => onReady());
+    return () => window.cancelAnimationFrame(raf);
+  }, [mounted, onReady]);
 
   const printedAt = (() => {
     try {
