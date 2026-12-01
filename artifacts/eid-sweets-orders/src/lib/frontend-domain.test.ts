@@ -3,7 +3,7 @@ import { getHijriDateInfo, formatDualDate, getUpcomingEidMilestones } from "./hi
 import { playOrderChime, unlockAudioContext } from "./audio";
 import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from "./format";
 import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from "./cart";
-import { aggregateKitchenItems, sanitizeCsvCell } from "./admin-helpers";
+import { aggregateKitchenItems, isCashierOrder, sanitizeCsvCell } from "./admin-helpers";
 import { getWhatsAppLink } from "./whatsapp";
 import { copy } from "../locales";
 import {
@@ -316,5 +316,16 @@ describe("Cart Sanitization, Half-Kilo Parity, Hijri Boundaries & WhatsApp", () 
     expect(halfKiloRow?.orderCount).toBe(2);
     expect(kiloRow?.totalQty).toBe(2);
     expect(kiloRow?.orderCount).toBe(1);
+  });
+
+  it("identifies cashier / POS orders accurately while excluding normal online pickup & delivery orders", () => {
+    expect(isCashierOrder({ createdBy: "admin", customerName: "أحمد", pickupTime: "10:00 م", orderNumber: "91234" })).toBe(true);
+    expect(isCashierOrder({ createdBy: "guest", customerName: "عميل مباشر", pickupTime: "10:00 م", orderNumber: "91234" })).toBe(true);
+    expect(isCashierOrder({ createdBy: "guest", customerName: "سارة", pickupTime: "استلام فوري (كاشير)", orderNumber: "91234" })).toBe(true);
+    expect(isCashierOrder({ createdBy: "guest", customerName: "سارة", pickupTime: "09:00 م", orderNumber: "104" })).toBe(true);
+    expect(isCashierOrder({ createdBy: "guest", customerName: "سارة", pickupTime: "09:00 م", orderNumber: "104-2" })).toBe(true);
+
+    expect(isCashierOrder({ createdBy: "guest", customerName: "محمد", pickupTime: "10:00 م", orderNumber: "45919" })).toBe(false);
+    expect(isCashierOrder({ createdBy: null, customerName: "منى", pickupTime: "08:00 م", orderNumber: "83921" })).toBe(false);
   });
 });

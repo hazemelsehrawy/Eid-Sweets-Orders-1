@@ -1456,6 +1456,7 @@ async function listOrderRecords(filters: {
   id?: number;
   status?: string;
   deliveryMethod?: "pickup" | "delivery";
+  source?: "cashier";
   date?: string;
   search?: string;
   timeframe?: string;
@@ -1477,6 +1478,16 @@ async function listOrderRecords(filters: {
       }
       if (filters.deliveryMethod) {
         conditions.push(eq(ordersTable.deliveryMethod, filters.deliveryMethod));
+      }
+      if (filters.source === "cashier") {
+        conditions.push(
+          or(
+            eq(ordersTable.createdBy, "admin"),
+            eq(sql`btrim(${ordersTable.customerName})`, "عميل مباشر"),
+            ilike(ordersTable.pickupTime, "%كاشير%"),
+            sql`btrim(${ordersTable.orderNumber}) ~ '^[0-9]{3}(-[0-9]+)?$'`,
+          ),
+        );
       }
       if (filters.date) {
         conditions.push(eq(ordersTable.pickupDate, filters.date));
@@ -1562,6 +1573,7 @@ async function listOrderRecords(filters: {
       if (filters.id !== undefined && order.id !== filters.id) return false;
       if (filters.status && order.status !== filters.status) return false;
       if (filters.deliveryMethod && (order.deliveryMethod || "pickup") !== filters.deliveryMethod) return false;
+      if (filters.source === "cashier" && !isDirectOrderRecord(order)) return false;
       if (filters.date && order.pickupDate !== filters.date) return false;
       if (filters.search) {
         const s = filters.search.toLowerCase();
@@ -1605,10 +1617,12 @@ router.get("/orders", requirePermission(["orders", "inventory"]), async (req, re
       req.query.deliveryMethod === "delivery" || req.query.deliveryMethod === "pickup"
         ? req.query.deliveryMethod
         : undefined;
+    const rawSource = req.query.source === "cashier" ? "cashier" : undefined;
     try {
       const orders = await listOrderRecords({
         status: typeof req.query.status === "string" ? req.query.status : undefined,
         deliveryMethod: rawDeliveryMethod,
+        source: rawSource,
         date: rawDate || undefined,
         search: rawSearch || undefined,
         timeframe: typeof req.query.timeframe === "string" ? req.query.timeframe : undefined,

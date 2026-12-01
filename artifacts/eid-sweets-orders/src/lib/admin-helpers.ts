@@ -66,3 +66,20 @@ export function aggregateKitchenItems(orders: KitchenOrderLike[]): AggregatedKit
     }))
     .sort((a, b) => b.totalQty - a.totalQty);
 }
+
+export function isCashierOrder(order: {
+  createdBy?: string | null;
+  customerName?: string | null;
+  pickupTime?: string | null;
+  orderNumber?: string | null;
+}): boolean {
+  const name = String(order.customerName ?? '').trim();
+  const pickup = String(order.pickupTime ?? '').trim();
+  const orderNum = String(order.orderNumber ?? '').trim();
+  return (
+    order.createdBy === 'admin' ||
+    name === 'عميل مباشر' ||
+    pickup.includes('كاشير') ||
+    /^\d{3}(?:-\d+)?$/.test(orderNum)
+  );
+}

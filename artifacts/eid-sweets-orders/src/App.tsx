@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tan
 import { playOrderChime } from '@/lib/audio';
 import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from '@/lib/format';
 import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from '@/lib/cart';
-import { aggregateKitchenItems, sanitizeCsvCell } from '@/lib/admin-helpers';
+import { aggregateKitchenItems, isCashierOrder, sanitizeCsvCell } from '@/lib/admin-helpers';
 import { getWhatsAppLink } from '@/lib/whatsapp';
 import { PrintableReceipt } from '@/components/receipt/PrintableReceipt';
 import { StaffPortalShareCard, STAFF_PORTAL_PATH } from '@/components/StaffPortalShareCard';
@@ -5215,7 +5215,7 @@ function OrdersPage() {
   const initialQuery = useMemo(() => parseOrdersQueryParams(searchString), [searchString]);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState<OrderStatus | undefined>(() => initialQuery.status as OrderStatus | undefined);
-  const [deliveryFilter, setDeliveryFilter] = useState<'all' | 'pickup' | 'delivery'>('all');
+  const [deliveryFilter, setDeliveryFilter] = useState<'all' | 'pickup' | 'delivery' | 'cashier'>('all');
   const [timeframe, setTimeframe] = useState<'all' | 'today' | 'week' | 'month' | 'custom'>(
     () => initialQuery.timeframe ?? 'all',
   );
@@ -5281,14 +5281,15 @@ function OrdersPage() {
   const params = useMemo(() => ({
     ...(debouncedSearch ? { search: debouncedSearch } : {}),
     ...(status ? { status } : {}),
-    ...(deliveryFilter !== 'all' ? { deliveryMethod: deliveryFilter } : {}),
+    ...(deliveryFilter === 'pickup' || deliveryFilter === 'delivery' ? { deliveryMethod: deliveryFilter } : {}),
+    ...(deliveryFilter === 'cashier' ? { source: 'cashier' } : {}),
     ...(timeframe !== 'all' && timeframe !== 'custom' ? { timeframe } : {}),
     ...(customDate && timeframe === 'custom' ? { date: customDate } : {}),
   }), [debouncedSearch, status, deliveryFilter, timeframe, customDate]);
 
-  const ordersQuery = useListOrders(params, {
+  const ordersQuery = useListOrders(params as any, {
     query: {
-      queryKey: getListOrdersQueryKey(params),
+      queryKey: getListOrdersQueryKey(params as any),
       refetchInterval: 30_000,
     },
   });
@@ -5307,7 +5308,9 @@ function OrdersPage() {
 
   const displayOrders = useMemo(() => {
     return rawOrders.filter((order) => {
-      if (deliveryFilter !== 'all' && (order.deliveryMethod || 'pickup') !== deliveryFilter) {
+      if (deliveryFilter === 'cashier') {
+        if (!isCashierOrder(order)) return false;
+      } else if (deliveryFilter !== 'all' && (order.deliveryMethod || 'pickup') !== deliveryFilter) {
         return false;
       }
       const todayStr = getTodayCairo();
@@ -5650,6 +5653,19 @@ function OrdersPage() {
           >
             <Truck size={12} />
             <span>{t('deliveryBadge')}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="button-filter-delivery-cashier"
+            onClick={() => setDeliveryFilter('cashier')}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition-all ${
+              deliveryFilter === 'cashier'
+                ? 'bg-amber-600 text-white shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <Zap size={12} />
+            <span>{language === 'ar' ? 'كاشير' : 'Cashier'}</span>
           </button>
         </div>
 

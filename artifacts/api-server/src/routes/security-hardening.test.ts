@@ -629,4 +629,48 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     expect(cookieHeader).toContain("HttpOnly");
     expect(cookieHeader).toContain("SameSite=Strict");
   });
+
+  it("filters GET /orders?source=cashier to return only POS/cashier orders", async () => {
+    const ownerToken = createSessionToken(1);
+
+    const guestOrder = await request(app)
+      .post("/orders")
+      .set("x-staff-session", ownerToken)
+      .send({
+        customerName: "عميل موقع عادي",
+        phoneNumber: "01022334455",
+        pickupDate: "2026-04-16",
+        pickupTime: "09:00 م",
+        deliveryMethod: "pickup",
+        createdBy: "guest",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(guestOrder.status).toBe(201);
+    expect(guestOrder.body.createdBy).toBe("guest");
+
+    const cashierOrder = await request(app)
+      .post("/orders")
+      .set("x-staff-session", ownerToken)
+      .send({
+        customerName: "عميل مباشر",
+        phoneNumber: "01099887766",
+        pickupDate: "2026-04-16",
+        pickupTime: "استلام فوري (كاشير)",
+        deliveryMethod: "pickup",
+        createdBy: "admin",
+        orderType: "pos",
+        status: "delivered",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(cashierOrder.status).toBe(201);
+    expect(cashierOrder.body.createdBy).toBe("admin");
+
+    const filtered = await request(app)
+      .get("/orders?source=cashier")
+      .set("x-staff-session", ownerToken);
+    expect(filtered.status).toBe(200);
+    const ids = filtered.body.map((o: { id: number }) => o.id);
+    expect(ids).toContain(cashierOrder.body.id);
+    expect(ids).not.toContain(guestOrder.body.id);
+  });
 });
