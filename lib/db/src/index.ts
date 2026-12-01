@@ -18,6 +18,8 @@ export const hasDatabaseUrl = Boolean(process.env.DATABASE_URL);
 
 const rawUrl = process.env.DATABASE_URL || "";
 const isLocalhost = !rawUrl || rawUrl.includes("localhost") || rawUrl.includes("127.0.0.1");
+const isSupabaseHost = rawUrl.includes(".pooler.supabase.com") || rawUrl.includes(".supabase.co");
+const dbSslCa = process.env.DB_SSL_CA?.replace(/\\n/g, "\n").trim();
 
 export const pool = new Pool({
   connectionString:
@@ -28,7 +30,16 @@ export const pool = new Pool({
   idleTimeoutMillis: 10000,
   ssl: isLocalhost
     ? false
-    : { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false" },
+    : dbSslCa
+      ? { ca: dbSslCa, rejectUnauthorized: true }
+      : {
+          rejectUnauthorized:
+            process.env.DB_SSL_REJECT_UNAUTHORIZED === "true"
+              ? true
+              : process.env.DB_SSL_REJECT_UNAUTHORIZED === "false"
+                ? false
+                : !isSupabaseHost,
+        },
 });
 
 pool.on("error", (err) => {
