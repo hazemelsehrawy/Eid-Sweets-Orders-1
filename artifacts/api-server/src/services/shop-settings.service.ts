@@ -4,7 +4,6 @@ import { ensureDatabaseSchema } from "./db-init.service";
 import {
   hashPassword,
   verifyPassword,
-  type RateLimitEntry,
 } from "./staff-auth.service";
 
 export const DELIVERED_OVERRIDE_KEY = "delivered_order_override_password_hash";
@@ -13,8 +12,6 @@ export const fallbackShopSettings = new Map<
   string,
   { value: string; updatedAt: string }
 >();
-
-export const overrideRateLimits = new Map<string, RateLimitEntry>();
 
 export class OverrideValidationError extends Error {
   constructor(message: string) {
@@ -237,11 +234,20 @@ export function appendOverrideAuditNote(
   actorLabel: string,
   reason?: string,
 ): string {
-  const cleanActor = (actorLabel || "staff").trim().replace(/^@+/, "");
-  const cleanReason = (reason || "").trim().slice(0, 200);
+  const sanitizeAuditFragment = (val: string, maxLen: number) =>
+    val
+      .replace(/[\x00-\x1F\x7F\r\n\t]+/g, " ")
+      .replace(/[\[\]]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, maxLen);
+
+  const cleanActor = sanitizeAuditFragment((actorLabel || "staff").replace(/^@+/, ""), 64) || "staff";
+  const cleanReason = sanitizeAuditFragment(reason || "", 200);
+  const stamp = new Date().toISOString();
   const tag = cleanReason
-    ? `[تعديل بعد الاستلام بواسطة @${cleanActor} — السبب: ${cleanReason}]`
-    : `[تعديل بعد الاستلام بواسطة @${cleanActor}]`;
+    ? `[تعديل بعد الاستلام بواسطة @${cleanActor} — ${stamp} — السبب: ${cleanReason}]`
+    : `[تعديل بعد الاستلام بواسطة @${cleanActor} — ${stamp}]`;
   const existing = (existingNotes || "").trim();
   return existing ? `${existing}\n${tag}` : tag;
 }

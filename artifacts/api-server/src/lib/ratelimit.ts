@@ -39,14 +39,17 @@ function normalizeCandidateIp(raw: unknown): string | null {
 }
 
 /**
- * Extracts the client IP safely using Vercel/proxy `x-real-ip` or Express's
- * trust-proxy-derived `req.ip`, falling back to validated rightmost XFF / socket IP.
+ * Extracts the client IP safely: trusts `x-real-ip` ONLY when explicitly behind
+ * Vercel or TRUST_X_REAL_IP=true; otherwise prefers Express's trust-proxy `req.ip`,
+ * falling back to validated rightmost XFF / socket IP.
  */
 export function extractClientIp(req: Request): string {
-  const realIp = normalizeCandidateIp(
-    Array.isArray(req.headers["x-real-ip"]) ? req.headers["x-real-ip"][0] : req.headers["x-real-ip"],
-  );
-  if (realIp) return realIp;
+  if (process.env.VERCEL || process.env.TRUST_X_REAL_IP === "true") {
+    const realIp = normalizeCandidateIp(
+      Array.isArray(req.headers["x-real-ip"]) ? req.headers["x-real-ip"][0] : req.headers["x-real-ip"],
+    );
+    if (realIp) return realIp;
+  }
 
   const expressIp = normalizeCandidateIp(req.ip);
   if (expressIp) return expressIp;

@@ -432,6 +432,7 @@ async function getUsersDirectoryMap(): Promise<Map<string, EmployeeProfileUser>>
 export async function getActiveShiftRecord(
   userId: string,
   executor: Pick<typeof db, "select"> = db,
+  options?: { lock?: "share" | "update" },
 ): Promise<{
   id: number;
   userId: string;
@@ -443,7 +444,7 @@ export async function getActiveShiftRecord(
   if (process.env.DATABASE_URL) {
     try {
       await ensureDatabaseSchema();
-      const [active] = await executor
+      const baseQuery = executor
         .select({
           id: staffShiftsTable.id,
           userId: staffShiftsTable.userId,
@@ -459,6 +460,10 @@ export async function getActiveShiftRecord(
         )
         .orderBy(desc(staffShiftsTable.startedAt))
         .limit(1);
+
+      const [active] = options?.lock
+        ? await baseQuery.for(options.lock)
+        : await baseQuery;
 
       if (!active) return null;
       return {

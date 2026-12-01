@@ -895,12 +895,18 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     };
   }, [printingOrder]);
 
-  // Reset completion state on fresh open
+  // Reset draft & completion state on fresh open
   useEffect(() => {
     if (isOpen) {
       setLastCompletedOrder(null);
       setMobilePosTab('catalog');
       setPrintingOrder(null);
+      setSearch('');
+      setFilterUnit('all');
+      setCart({});
+      setCustomerPhone('');
+      setNotes('');
+      setReceivedCash('');
       setDeliveryMethod('pickup');
       setDeliveryAddress('');
       setPosError('');
@@ -1051,6 +1057,8 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
       setLastCompletedOrder(result);
       setPrintingOrder(result);
       setCart({});
+      setCustomerPhone('');
+      setNotes('');
       setReceivedCash('');
       setDeliveryMethod('pickup');
       setDeliveryAddress('');
@@ -4634,6 +4642,16 @@ function AdminOverview() {
           queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
           queryClient.invalidateQueries({ queryKey: ['employee-revenue-profile'] });
         },
+        onError: (err) => {
+          alert(
+            extractCleanApiError(
+              err,
+              language === 'ar'
+                ? 'تعذر تحديث حالة الطلب. برجاء المحاولة لاحقاً.'
+                : 'Failed to update order status. Please try again.',
+            ),
+          );
+        },
       },
     );
   };
@@ -5231,8 +5249,6 @@ function OrdersPage() {
     }
     if (parsed.timeframe !== undefined) {
       setTimeframe(parsed.timeframe);
-    } else if (searchString.includes('status=')) {
-      setTimeframe('all');
     }
     if (parsed.orderId !== undefined) {
       setSelectedId(parsed.orderId);
@@ -5435,7 +5451,21 @@ function OrdersPage() {
       },
     );
   };
-  const exportCsv = async () => { const result = await exportQuery.refetch(); if (result.data) { const url = URL.createObjectURL(new Blob([result.data], { type: 'text/csv' })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'saffron-seed-orders.csv'; anchor.click(); URL.revokeObjectURL(url); } };
+  const exportCsv = async () => {
+    const result = await exportQuery.refetch();
+    if (result.isError) {
+      alert(language === 'ar' ? 'تعذر تصدير الطلبات حالياً. يرجى المحاولة مرة أخرى.' : 'Failed to export orders CSV. Please try again.');
+      return;
+    }
+    if (result.data) {
+      const url = URL.createObjectURL(new Blob([result.data], { type: 'text/csv' }));
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'saffron-seed-orders.csv';
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  };
 
   const allVisibleSelected = displayOrders.length > 0 && displayOrders.every((o) => selectedOrderIds.has(o.id));
   const someVisibleSelected = displayOrders.some((o) => selectedOrderIds.has(o.id));
@@ -5891,7 +5921,7 @@ function OrdersPage() {
                               {order.deliveryMethod === 'delivery' ? <Truck size={10} /> : <Store size={10} />}
                               <span>{order.deliveryMethod === 'delivery' ? t('deliveryBadge') : t('pickupBadge')}</span>
                             </span>
-                            {(order.pickupTime?.includes('كاشير') || /^\d{3}(?:-\d+)?$/.test(order.orderNumber)) && (
+                            {isCashierOrder(order) && (
                               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[hsl(38_74%_63%/0.2)] text-[hsl(34_65%_35%)] dark:text-[hsl(38_74%_63%)] text-[10px] font-bold">
                                 {language === 'ar' ? 'كاشير' : 'POS'}
                                 {order.orderNumber.includes('-') && (
@@ -6059,7 +6089,7 @@ function OrdersPage() {
                             {order.deliveryMethod === 'delivery' ? <Truck size={10} /> : <Store size={10} />}
                             <span>{order.deliveryMethod === 'delivery' ? t('deliveryBadge') : t('pickupBadge')}</span>
                           </span>
-                          {(order.pickupTime?.includes('كاشير') || /^\d{3}(?:-\d+)?$/.test(order.orderNumber)) && (
+                          {isCashierOrder(order) && (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[hsl(38_74%_63%/0.2)] text-[hsl(34_65%_35%)] dark:text-[hsl(38_74%_63%)] text-[10px] font-bold">
                               {language === 'ar' ? 'كاشير' : 'POS'}
                               {order.orderNumber.includes('-') && (
@@ -6332,6 +6362,7 @@ function OrdersPage() {
       <OrderDetail
         order={selectedQuery.data || displayOrders.find((o) => o.id === selectedId)}
         isLoading={selectedQuery.isLoading && !displayOrders.some((o) => o.id === selectedId)}
+        isStatusUpdating={updateOrder.isPending || overrideSubmitting}
         onClose={() => {
           setSelectedId(null);
           setStartWithDepositEdit(false);
@@ -6392,12 +6423,14 @@ function parseCleanAmount(val: unknown): number {
 function OrderDetail({
   order,
   isLoading,
+  isStatusUpdating = false,
   onClose,
   onStatus,
   startEditingDeposit = false,
 }: {
   order?: Order;
   isLoading: boolean;
+  isStatusUpdating?: boolean;
   onClose: () => void;
   onStatus: (order: Order, status: OrderStatus) => void;
   startEditingDeposit?: boolean;
@@ -6447,7 +6480,9 @@ function OrderDetail({
     setErrorMessage('');
   }, [order?.id, startEditingDeposit]);
 
-  useEscapeKey(true, onClose);
+  const isDetailBusy = isStatusUpdating || updateOrder.isPending || paymentOverrideSubmitting;
+
+  useEscapeKey(!isDetailBusy, onClose);
 
   useEffect(() => {
     if (startEditingDeposit) {
@@ -6680,7 +6715,7 @@ function OrderDetail({
       role="dialog"
       aria-modal="true"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !isDetailBusy) onClose();
       }}
       className="fixed inset-0 z-50 flex items-end justify-center bg-[hsl(164_31%_18%/0.4)] p-0 backdrop-blur-[1px] sm:items-center sm:p-5"
     >
@@ -7084,8 +7119,9 @@ function OrderDetail({
               <button
                 type="button"
                 data-testid="button-accept-order"
+                disabled={isDetailBusy}
                 onClick={() => onStatus(order, 'accepted')}
-                className="rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all"
+                className="rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all disabled:opacity-50"
               >
                 {t('accept')}
               </button>
@@ -7094,8 +7130,9 @@ function OrderDetail({
               <button
                 type="button"
                 data-testid="button-start-order"
+                disabled={isDetailBusy}
                 onClick={() => onStatus(order, 'preparing')}
-                className="rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all"
+                className="rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all disabled:opacity-50"
               >
                 {t('startPreparing')}
               </button>
@@ -7104,8 +7141,9 @@ function OrderDetail({
               <button
                 type="button"
                 data-testid="button-mark-ready"
+                disabled={isDetailBusy}
                 onClick={() => onStatus(order, 'ready')}
-                className="rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all"
+                className="rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all disabled:opacity-50"
               >
                 {t('markReady')}
               </button>
@@ -7114,8 +7152,9 @@ function OrderDetail({
               <button
                 type="button"
                 data-testid="button-mark-collected"
+                disabled={isDetailBusy}
                 onClick={() => onStatus(order, 'delivered')}
-                className="rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all"
+                className="rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground shadow-sm hover:bg-primary/85 hover:shadow-md active:scale-95 transition-all disabled:opacity-50"
               >
                 {t('markCollected')}
               </button>
@@ -7133,8 +7172,9 @@ function OrderDetail({
             <button
               type="button"
               data-testid="button-decline-order"
+              disabled={isDetailBusy}
               onClick={() => onStatus(order, 'rejected')}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[hsl(3_58%_48%/0.4)] bg-[hsl(3_58%_48%/0.06)] px-4 py-2.5 text-sm font-bold text-[hsl(3_58%_40%)] hover:bg-[hsl(3_58%_48%/0.16)] hover:border-[hsl(3_58%_48%/0.65)] hover:shadow-xs active:scale-95 transition-all"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[hsl(3_58%_48%/0.4)] bg-[hsl(3_58%_48%/0.06)] px-4 py-2.5 text-sm font-bold text-[hsl(3_58%_40%)] hover:bg-[hsl(3_58%_48%/0.16)] hover:border-[hsl(3_58%_48%/0.65)] hover:shadow-xs active:scale-95 transition-all disabled:opacity-50"
             >
               {!isOwner && order.status === 'delivered' && <Lock size={13} className="shrink-0" />}
               <span>{t('decline')}</span>
@@ -7346,6 +7386,8 @@ function KitchenPage() {
 
         {ordersQuery.isLoading ? (
           <PageLoader label={language === 'ar' ? 'جاري تجميع طلبيات المعمل' : 'Calculating kitchen batches'} />
+        ) : ordersQuery.isError ? (
+          <QueryError retry={() => ordersQuery.refetch()} />
         ) : aggregatedItems.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-border p-12 text-center text-muted-foreground">
             {language === 'ar'
@@ -7353,7 +7395,15 @@ function KitchenPage() {
               : 'No orders scheduled for kitchen preparation on this date.'}
           </div>
         ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="space-y-4">
+            {allOrders.length >= 200 && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs font-semibold text-amber-900 dark:text-amber-300">
+                {language === 'ar'
+                  ? 'تنبيه: تم عرض أول 200 طلب لهذا اليوم فقط. قد توجد طلبات إضافية تتجاوز الحد.'
+                  : 'Notice: Showing up to 200 orders for this date. Additional orders may exceed this limit.'}
+              </div>
+            )}
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {aggregatedItems.map((item) => (
               <div
                 key={item.key}
@@ -7380,6 +7430,7 @@ function KitchenPage() {
                 </div>
               </div>
             ))}
+            </div>
           </div>
         )}
       </div>
@@ -9362,7 +9413,7 @@ function AnalyticsPage() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const getUnitBadge = (unit?: string) => {
@@ -11300,7 +11351,7 @@ function Router() {
         <Route path="/admin/kitchen"><AdminGuard><AdminShell><PermissionGuard permission="orders"><KitchenPage /></PermissionGuard></AdminShell></AdminGuard></Route>
         <Route path="/admin/categories"><AdminGuard><AdminShell><PermissionGuard permission="inventory"><CategoriesPage /></PermissionGuard></AdminShell></AdminGuard></Route>
         <Route path="/admin/analytics"><AdminGuard><AdminShell><PermissionGuard permission="analytics"><AnalyticsPage /></PermissionGuard></AdminShell></AdminGuard></Route>
-        <Route path="/admin/team/:userId"><AdminGuard><AdminShell><EmployeeRevenueProfilePage /></AdminShell></AdminGuard></Route>
+        <Route path="/admin/team/:userId"><AdminGuard><AdminShell><OwnerOnlyGuard><EmployeeRevenueProfilePage /></OwnerOnlyGuard></AdminShell></AdminGuard></Route>
         <Route path="/admin/team"><AdminGuard><AdminShell><OwnerOnlyGuard><TeamPage /></OwnerOnlyGuard></AdminShell></AdminGuard></Route>
         <Route component={NotFound} />
       </Switch>
@@ -11329,6 +11380,7 @@ function UnifiedAuthProvider({ children }: { children: ReactNode }) {
       localStorage.removeItem('staff_token');
       localStorage.removeItem('local_staff_role');
       localStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
+      sessionStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
     } catch {}
     queryClient.clear();
     setIsSignedIn(false);
@@ -11370,7 +11422,9 @@ function UnifiedAuthProvider({ children }: { children: ReactNode }) {
           }
           localStorage.setItem('local_staff_role', role);
           localStorage.removeItem('staff_token');
+          sessionStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
         } catch {}
+        queryClient.clear();
         setIsSignedIn(true);
         await queryClient.invalidateQueries({ queryKey: getGetStaffAccessQueryKey() });
         return { success: true };

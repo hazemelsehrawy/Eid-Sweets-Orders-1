@@ -68,12 +68,24 @@ const clerkAppearance = {
 function ClerkBridge({ children }: { children: ReactNode }) {
   const { isLoaded, isSignedIn } = useAuth();
   const { signOut } = useClerk();
+  const currentQueryClient = useQueryClient();
 
   const handleSignOut = async (options?: { redirectUrl?: string }) => {
     try {
       localStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
+      sessionStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
     } catch {}
+    currentQueryClient.clear();
     await signOut({ redirectUrl: options?.redirectUrl || basePath || '/' });
+  };
+
+  const clearLocalSession = () => {
+    try {
+      localStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
+      sessionStorage.removeItem('eid_sweets_whatsapp_broadcast_sent');
+    } catch {}
+    currentQueryClient.clear();
+    void signOut({ redirectUrl: `${basePath}${STAFF_PORTAL_PATH}` || STAFF_PORTAL_PATH }).catch(() => {});
   };
 
   const value = useMemo(
@@ -82,6 +94,7 @@ function ClerkBridge({ children }: { children: ReactNode }) {
       isSignedIn: Boolean(isSignedIn),
       signOut: handleSignOut,
       signIn: async () => ({ success: true }),
+      clearLocalSession,
     }),
     [isLoaded, isSignedIn, signOut],
   );

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import type { Order } from '@workspace/api-client-react';
 import { formatDualDate } from '@/lib/hijri';
+import { formatReceiptPickupTime } from '@/lib/admin-helpers';
 
 const money = new Intl.NumberFormat('ar-EG', {
   style: 'currency',
@@ -56,7 +57,7 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
     }
   })();
 
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [qrState, setQrState] = useState<{ orderNumber: string; url: string } | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -64,21 +65,27 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
 
   useEffect(() => {
     let active = true;
+    const currentOrderNumber = order.orderNumber;
+    setQrState(null);
     const base = (import.meta.env.BASE_URL || '/').replace(/\/$/, '');
-    const trackUrl = `${window.location.origin}${base}/track?orderNumber=${encodeURIComponent(order.orderNumber)}`;
+    const trackUrl = `${window.location.origin}${base}/track?orderNumber=${encodeURIComponent(currentOrderNumber)}`;
     QRCode.toDataURL(trackUrl, {
       width: 140,
       margin: 1,
       color: { dark: '#000000', light: '#ffffff' },
     })
       .then((url) => {
-        if (active) setQrDataUrl(url);
+        if (active) setQrState({ orderNumber: currentOrderNumber, url });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setQrState(null);
+      });
     return () => {
       active = false;
     };
   }, [order.orderNumber]);
+
+  const qrDataUrl = qrState?.orderNumber === order.orderNumber ? qrState.url : '';
 
   const deposit = order.depositAmount ?? 0;
   const remaining =
@@ -134,14 +141,7 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
         <div className="receipt-customer-row">
           <span>{isDelivery ? 'موعد التوصيل:' : 'موعد الاستلام:'}</span>
           <strong dir="rtl" className="text-right">
-            {formatDualDate(order.pickupDate, 'ar')} —{' '}
-            {(() => {
-              const parts = String(order.pickupTime || '').split(':');
-              const h = parseInt(parts[0], 10);
-              if (isNaN(h)) return order.pickupTime;
-              const h12 = h % 12 === 0 ? 12 : h % 12;
-              return `${String(h12).padStart(2, '0')}:${parts[1] || '00'} ${h >= 12 ? 'م' : 'ص'}`;
-            })()}
+            {formatDualDate(order.pickupDate, 'ar')} — {formatReceiptPickupTime(order.pickupTime)}
           </strong>
         </div>
         {isDelivery && order.deliveryAddress && (

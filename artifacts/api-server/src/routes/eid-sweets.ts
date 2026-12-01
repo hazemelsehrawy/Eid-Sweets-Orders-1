@@ -161,6 +161,41 @@ class OverrideRateLimitError extends Error {
   }
 }
 
+function resolveOrderPaymentFields(params: {
+  totalPrice: number;
+  isStaff: boolean;
+  isDirectDelivered: boolean;
+  rawDepositAmount?: unknown;
+  rawPaymentStatus?: unknown;
+}): {
+  depositAmount: number;
+  remainingBalance: number;
+  paymentStatus: "unpaid" | "partially_paid" | "paid";
+} {
+  const { totalPrice, isStaff, isDirectDelivered, rawDepositAmount, rawPaymentStatus } = params;
+  if (!isStaff) {
+    return { depositAmount: 0, remainingBalance: totalPrice, paymentStatus: "unpaid" };
+  }
+  if (isDirectDelivered) {
+    return { depositAmount: totalPrice, remainingBalance: 0, paymentStatus: "paid" };
+  }
+  const hasExplicitDeposit = rawDepositAmount !== undefined && rawDepositAmount !== null && String(rawDepositAmount).trim() !== "";
+  let depositAmount = hasExplicitDeposit
+    ? Math.min(totalPrice, parseDepositAmount(rawDepositAmount))
+    : rawPaymentStatus === "paid"
+    ? totalPrice
+    : 0;
+  depositAmount = Number(depositAmount.toFixed(2));
+  const remainingBalance = Number(Math.max(0, totalPrice - depositAmount).toFixed(2));
+  const paymentStatus: "unpaid" | "partially_paid" | "paid" =
+    remainingBalance <= 0 && totalPrice > 0
+      ? "paid"
+      : depositAmount > 0
+      ? "partially_paid"
+      : "unpaid";
+  return { depositAmount, remainingBalance, paymentStatus };
+}
+
 function extractOverrideInputs(req: Request): {
   overridePassword: string | undefined;
   overrideReason: string;
@@ -172,8 +207,32 @@ function extractOverrideInputs(req: Request): {
   const overridePassword =
     bodyPwd !== undefined ? bodyPwd : typeof headerStr === "string" ? headerStr : undefined;
   const overrideReason =
-    typeof req.body?.overrideReason === "string" ? req.body.overrideReason.trim().slice(0, 200) : "";
+    typeof req.body?.overrideReason === "string"
+      ? sanitizeTextInput(req.body.overrideReason.replace(/[\r\n\t]+/g, " "), 200)
+      : "";
   return { overridePassword, overrideReason };
+}
+
+async function enforceOverrideRateLimit(
+  req: Request,
+  authUser: Awaited<ReturnType<typeof getAuthenticatedUser>>,
+): Promise<void> {
+  if ((authUser && isOwner(authUser)) || !shouldEnforceInCurrentRequest(req)) {
+    return;
+  }
+  const userLimit = await checkDistributedRateLimit(
+    "sensitive",
+    `override:user:${authUser?.id || "anon"}`,
+  );
+  const ipLimit = await checkDistributedRateLimit(
+    "sensitive",
+    `override:ip:${extractClientIp(req)}`,
+  );
+  if (!userLimit.success || !ipLimit.success) {
+    throw new OverrideRateLimitError(
+      "محاولات كثيرة لكلمة مرور التعديل. يرجى الانتظار بضع دقائق.",
+    );
+  }
 }
 
 async function assertCollectedOrderOverride(
@@ -181,24 +240,13 @@ async function assertCollectedOrderOverride(
   authUser: Awaited<ReturnType<typeof getAuthenticatedUser>>,
   overridePassword: string | undefined,
   txExecutor?: Pick<typeof db, "select">,
+  rateLimitPrechecked = false,
 ): Promise<void> {
   if (authUser && isOwner(authUser)) {
     return;
   }
-  if (shouldEnforceInCurrentRequest(req)) {
-    const userLimit = await checkDistributedRateLimit(
-      "sensitive",
-      `override:user:${authUser?.id || "anon"}`,
-    );
-    const ipLimit = await checkDistributedRateLimit(
-      "sensitive",
-      `override:ip:${extractClientIp(req)}`,
-    );
-    if (!userLimit.success || !ipLimit.success) {
-      throw new OverrideRateLimitError(
-        "محاولات كثيرة لكلمة مرور التعديل. يرجى الانتظار بضع دقائق.",
-      );
-    }
+  if (!rateLimitPrechecked) {
+    await enforceOverrideRateLimit(req, authUser);
   }
   const check = await verifyCollectedOrderOverride(overridePassword, txExecutor);
   if (!check.ok) {
@@ -457,11 +505,13 @@ router.post("/staff/claim-owner", sensitiveRateLimitMiddleware("claim-owner"), a
     }
 
     await ensureDefaultOwner();
+    const userPerms = hasStaffAccess(user) ? (isOwner(user) ? allStaffPermissions : []) : [];
     res.json({
-      staffAccess: true,
-      role: "owner",
-      permissions: allStaffPermissions,
-      canManageTeam: true,
+      bootstrapped: true,
+      staffAccess: hasStaffAccess(user),
+      role: isOwner(user) ? "owner" : "staff",
+      permissions: isOwner(user) ? allStaffPermissions : userPerms,
+      canManageTeam: isOwner(user),
       setupAvailable: false,
       userId: user.id,
     });
@@ -535,6 +585,7 @@ router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, r
               ),
             ),
           )
+          .orderBy(sql`CASE WHEN ${usersTable.status} = 'approved' THEN 0 ELSE 1 END`, asc(usersTable.id))
           .limit(1);
         if (rows.length > 0) targetUser = rows[0];
       } catch (err) {
@@ -543,20 +594,31 @@ router.post("/staff/login", sensitiveRateLimitMiddleware("login"), async (req, r
           sendDbUnavailable(res);
           return;
         }
-        targetUser = fallbackUsers.find(
+        const memMatches = fallbackUsers.filter(
           (u) =>
             u.role === selectedRole &&
             (u.username.toLowerCase() === normalizedLogin ||
               (u.email && u.email.toLowerCase() === normalizedLogin)),
         );
+        targetUser = memMatches.find((u) => u.status === "approved") ?? memMatches[0] ?? null;
       }
     } else {
-      targetUser = fallbackUsers.find(
+      const memMatches = fallbackUsers.filter(
         (u) =>
           u.role === selectedRole &&
           (u.username.toLowerCase() === normalizedLogin ||
             (u.email && u.email.toLowerCase() === normalizedLogin)),
       );
+      targetUser = memMatches.find((u) => u.status === "approved") ?? memMatches[0] ?? null;
+    }
+
+    if (targetUser && shouldEnforceInCurrentRequest(req)) {
+      const uidRate = await checkDistributedRateLimit("sensitive", `login-uid:${targetUser.id}`);
+      if (!uidRate.success) {
+        applyRateLimitHeaders(res, uidRate);
+        res.status(429).json({ error: "محاولات تسجيل دخول كثيرة جداً لهذا الحساب. يرجى الانتظار بضع دقائق." });
+        return;
+      }
     }
 
     if (!targetUser) {
@@ -660,13 +722,24 @@ router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (
           return;
         }
 
+        const cleanEmail = email ? String(email).trim() : null;
         const existing = await db
-          .select({ id: usersTable.id })
+          .select({ id: usersTable.id, username: usersTable.username })
           .from(usersTable)
-          .where(sql`LOWER(${usersTable.username}) = LOWER(${cleanUsername})`)
+          .where(
+            cleanEmail
+              ? or(
+                  sql`LOWER(${usersTable.username}) = LOWER(${cleanUsername})`,
+                  sql`LOWER(${usersTable.email}) = LOWER(${cleanEmail})`,
+                )
+              : sql`LOWER(${usersTable.username}) = LOWER(${cleanUsername})`,
+          )
           .limit(1);
         if (existing.length > 0) {
-          res.status(409).json({ error: "اسم المستخدم مسجل مسبقاً" });
+          const isUsernameDup = existing[0].username?.toLowerCase() === cleanUsername.toLowerCase();
+          res.status(409).json({
+            error: isUsernameDup ? "اسم المستخدم مسجل مسبقاً" : "البريد الإلكتروني مسجل مسبقاً",
+          });
           return;
         }
 
@@ -674,7 +747,7 @@ router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (
         await db.insert(usersTable).values({
           username: cleanUsername,
           fullName: String(fullName).trim(),
-          email: email ? String(email).trim() : null,
+          email: cleanEmail,
           passwordHash,
           role: "staff",
           status: "pending",
@@ -707,9 +780,17 @@ router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (
       return;
     }
 
-    const existingMem = fallbackUsers.find((u) => u.username.toLowerCase() === cleanUsername.toLowerCase());
+    const cleanEmailMem = email ? String(email).trim() : null;
+    const existingMem = fallbackUsers.find(
+      (u) =>
+        u.username.toLowerCase() === cleanUsername.toLowerCase() ||
+        Boolean(cleanEmailMem && u.email && u.email.toLowerCase() === cleanEmailMem.toLowerCase()),
+    );
     if (existingMem) {
-      res.status(409).json({ error: "اسم المستخدم مسجل مسبقاً" });
+      const isUsernameDup = existingMem.username.toLowerCase() === cleanUsername.toLowerCase();
+      res.status(409).json({
+        error: isUsernameDup ? "اسم المستخدم مسجل مسبقاً" : "البريد الإلكتروني مسجل مسبقاً",
+      });
       return;
     }
 
@@ -718,7 +799,7 @@ router.post("/staff/register", sensitiveRateLimitMiddleware("register"), async (
       id: newId,
       username: cleanUsername,
       fullName: String(fullName).trim(),
-      email: email ? String(email).trim() : `${cleanUsername}@local`,
+      email: cleanEmailMem,
       passwordHash: hashPassword(String(password)),
       role: "staff",
       status: "pending",
@@ -753,6 +834,10 @@ router.post("/staff/change-password", sensitiveRateLimitMiddleware("change-passw
     const { currentPassword, newPassword } = parsedChange.data;
 
     const userIdNum = parseInt(user.id, 10);
+    if (!Number.isInteger(userIdNum) || userIdNum <= 0) {
+      res.status(400).json({ error: "تغيير كلمة المرور متاح لحسابات النظام المحلية فقط" });
+      return;
+    }
     let targetUser: any = null;
 
     if (process.env.DATABASE_URL) {
@@ -788,7 +873,7 @@ router.post("/staff/change-password", sensitiveRateLimitMiddleware("change-passw
         .update(usersTable)
         .set({
           passwordHash: newHash,
-          tokenVersion: sql`${usersTable.tokenVersion} + 1`,
+          tokenVersion: sql`COALESCE(${usersTable.tokenVersion}, 1) + 1`,
           updatedAt: new Date(),
         })
         .where(eq(usersTable.id, userIdNum))
@@ -824,15 +909,19 @@ router.post("/staff/logout", async (req, res) => {
       if (process.env.DATABASE_URL) {
         await db
           .update(usersTable)
-          .set({ tokenVersion: sql`${usersTable.tokenVersion} + 1`, updatedAt: new Date() })
+          .set({ tokenVersion: sql`COALESCE(${usersTable.tokenVersion}, 1) + 1`, updatedAt: new Date() })
           .where(eq(usersTable.id, userIdNum))
-          .catch(() => {});
+          .catch((err) => {
+            console.error("Failed to bump tokenVersion on logout:", err);
+          });
       } else {
         const found = fallbackUsers.find((u) => u.id === userIdNum);
         if (found) found.tokenVersion = (found.tokenVersion ?? 1) + 1;
       }
     }
-  } catch {}
+  } catch (err) {
+    console.error("Staff logout lookup error:", err);
+  }
   res.clearCookie("staff_session", {
     httpOnly: true,
     sameSite: "strict",
@@ -1088,7 +1177,7 @@ router.patch(
         if (nextUsername !== undefined) patchValues.username = nextUsername;
         if (nextPasswordHash !== undefined) {
           patchValues.passwordHash = nextPasswordHash;
-          patchValues.tokenVersion = sql`${usersTable.tokenVersion} + 1`;
+          patchValues.tokenVersion = sql`COALESCE(${usersTable.tokenVersion}, 1) + 1`;
         }
 
         try {
@@ -1226,7 +1315,8 @@ router.get("/categories", async (req, res, next) => {
     const hasStaffCreds = Boolean(
       req.cookies?.staff_session ||
         req.headers["x-staff-session"] ||
-        req.headers.authorization,
+        req.headers.authorization ||
+        (req as any).auth?.userId,
     );
     const authUser = hasStaffCreds ? await getAuthenticatedUser(req) : null;
     const isStaffViewer = Boolean(authUser && hasStaffAccess(authUser));
@@ -1591,6 +1681,41 @@ async function listOrderRecords(filters: {
     .slice(offset, offset + limit);
 }
 
+const STRICT_ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const VALID_ORDER_STATUS_SET = new Set([
+  "pending",
+  "accepted",
+  "preparing",
+  "ready",
+  "delivered",
+  "rejected",
+]);
+const VALID_ORDER_LIST_TIMEFRAMES = new Set(["all", "today", "week", "month", "upcoming", "past"]);
+const VALID_ANALYTICS_TIMEFRAMES = new Set(["all", "today", "week", "month", "custom"]);
+
+function redactOrderPiiForInventory<
+  T extends {
+    customerName: string;
+    phoneNumber: string;
+    deliveryAddress?: string | null;
+    notes?: string | null;
+    totalPrice: number;
+    depositAmount: number;
+    remainingBalance: number;
+  },
+>(order: T): T {
+  return {
+    ...order,
+    customerName: "عميل",
+    phoneNumber: "",
+    deliveryAddress: null,
+    notes: null,
+    totalPrice: 0,
+    depositAmount: 0,
+    remainingBalance: 0,
+  };
+}
+
 router.get("/orders", requirePermission(["orders", "inventory"]), async (req, res, next) => {
   try {
     let parsedLimit: number | undefined;
@@ -1611,25 +1736,50 @@ router.get("/orders", requirePermission(["orders", "inventory"]), async (req, re
       }
       parsedOffset = n;
     }
-    const rawSearch = typeof req.query.search === "string" ? sanitizeTextInput(req.query.search, 100) : undefined;
+    const rawStatus = typeof req.query.status === "string" && req.query.status.trim()
+      ? req.query.status.trim()
+      : undefined;
+    if (rawStatus !== undefined && !VALID_ORDER_STATUS_SET.has(rawStatus)) {
+      res.status(400).json({ error: "حالة الطلب غير صالحة" });
+      return;
+    }
     const rawDate = typeof req.query.date === "string" ? sanitizeTextInput(req.query.date, 32) : undefined;
+    if (rawDate && !STRICT_ISO_DATE_REGEX.test(rawDate)) {
+      res.status(400).json({ error: "صيغة التاريخ غير صالحة" });
+      return;
+    }
+    const rawTimeframe = typeof req.query.timeframe === "string" && req.query.timeframe.trim()
+      ? req.query.timeframe.trim()
+      : undefined;
+    if (rawTimeframe !== undefined && !VALID_ORDER_LIST_TIMEFRAMES.has(rawTimeframe)) {
+      res.status(400).json({ error: "نطاق الموعد غير صالح" });
+      return;
+    }
+    const rawSearch = typeof req.query.search === "string" ? sanitizeTextInput(req.query.search, 100) : undefined;
     const rawDeliveryMethod =
       req.query.deliveryMethod === "delivery" || req.query.deliveryMethod === "pickup"
         ? req.query.deliveryMethod
         : undefined;
     const rawSource = req.query.source === "cashier" ? "cashier" : undefined;
+
+    const authUser = ((req as any).staffUser ?? (await getAuthenticatedUser(req))) as Awaited<
+      ReturnType<typeof getAuthenticatedUser>
+    >;
+    const canViewOrdersPii = Boolean(authUser && hasPermissionForUser(authUser, "orders"));
+
     try {
+      res.setHeader("Cache-Control", "no-store");
       const orders = await listOrderRecords({
-        status: typeof req.query.status === "string" ? req.query.status : undefined,
+        status: rawStatus,
         deliveryMethod: rawDeliveryMethod,
         source: rawSource,
         date: rawDate || undefined,
-        search: rawSearch || undefined,
-        timeframe: typeof req.query.timeframe === "string" ? req.query.timeframe : undefined,
+        search: canViewOrdersPii ? rawSearch || undefined : undefined,
+        timeframe: rawTimeframe,
         limit: parsedLimit,
         offset: parsedOffset,
       });
-      res.json(orders);
+      res.json(canViewOrdersPii ? orders : orders.map(redactOrderPiiForInventory));
     } catch {
       sendDbUnavailable(res);
     }
@@ -1757,8 +1907,9 @@ function aggregateCustomerOrders(
 }
 
 // GET /customers - unique customer directory for WhatsApp broadcasts (including direct POS & online customers)
-router.get("/customers", requirePermission(["orders", "analytics"]), async (req, res, next) => {
+router.get("/customers", requirePermission("orders"), async (req, res, next) => {
   try {
+    res.setHeader("Cache-Control", "no-store");
     const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 500;
     const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : 500;
     const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
@@ -1806,7 +1957,8 @@ router.post("/orders", async (req, res, next) => {
     const hasAuthCreds = Boolean(
       req.cookies?.staff_session ||
         req.headers["x-staff-session"] ||
-        req.headers.authorization,
+        req.headers.authorization ||
+        (req as any).auth?.userId,
     );
     const authUser = hasAuthCreds ? await getAuthenticatedUser(req) : null;
     const isAuthenticatedStaff = Boolean(authUser && hasPermissionForUser(authUser, "orders"));
@@ -1891,20 +2043,21 @@ router.post("/orders", async (req, res, next) => {
         input.pickupTime?.includes("كاشير") ||
         input.customerName === "عميل مباشر");
 
-    const deliveredAttributionShift =
-      authUser && isStaff && isDirectDelivered
-        ? await getActiveShiftRecord(String(authUser.id))
-        : null;
     const deliveredByUserId =
       authUser && isStaff && isDirectDelivered ? String(authUser.id) : null;
     const deliveredAtDate = isDirectDelivered ? new Date() : null;
-    const deliveredShiftId = deliveredAttributionShift?.id ?? null;
 
     if (process.env.DATABASE_URL) {
       try {
         await ensureSeedCategories();
 
         const createdId = await db.transaction(async (tx) => {
+          const deliveredAttributionShift =
+            authUser && isStaff && isDirectDelivered
+              ? await getActiveShiftRecord(String(authUser.id), tx, { lock: "share" })
+              : null;
+          const deliveredShiftId = deliveredAttributionShift?.id ?? null;
+
           // Pre-fetch all categories to map IDs cleanly
           const allCategories = await tx.select().from(categoriesTable);
 
@@ -1917,7 +2070,7 @@ router.post("/orders", async (req, res, next) => {
             }
 
             const effectiveUnit = (item.unit ?? matched.unit) as "kilo" | "half_kilo" | "box" | "piece";
-            if (effectiveUnit === "half_kilo" && matched.unit !== "kilo") {
+            if (effectiveUnit === "half_kilo" && matched.unit !== "kilo" && matched.unit !== "half_kilo") {
               throw new OrderValidationError(`الصنف ${matched.name} لا يدعم وحدة نصف كيلو`);
             }
             if (effectiveUnit !== matched.unit && !(effectiveUnit === "half_kilo" && matched.unit === "kilo")) {
@@ -1949,7 +2102,8 @@ router.post("/orders", async (req, res, next) => {
           const halfKiloQtyByCat = new Map<number, number>();
 
           for (const item of resolvedItems) {
-            if (item.effectiveUnit === "half_kilo") {
+            const category = categoryMap.get(item.categoryId)!;
+            if (item.effectiveUnit === "half_kilo" && category.unit === "kilo") {
               halfKiloQtyByCat.set(item.categoryId, (halfKiloQtyByCat.get(item.categoryId) || 0) + item.quantity);
             } else {
               regularQtyByCat.set(item.categoryId, (regularQtyByCat.get(item.categoryId) || 0) + item.quantity);
@@ -1986,7 +2140,7 @@ router.post("/orders", async (req, res, next) => {
             const category = categoryMap.get(item.categoryId)!;
             const itemUnit = item.effectiveUnit;
             let unitPrice = numberValue(category.pricePerUnit);
-            if (itemUnit === "half_kilo") {
+            if (itemUnit === "half_kilo" && category.unit === "kilo") {
               unitPrice =
                 category.halfKiloPrice !== null && category.halfKiloPrice !== undefined && Number(category.halfKiloPrice) > 0
                   ? numberValue(category.halfKiloPrice)
@@ -2006,28 +2160,14 @@ router.post("/orders", async (req, res, next) => {
           const totalPrice = Number(preparedItems.reduce((sum, item) => sum + item.subtotal, 0).toFixed(2));
 
           // FIN-01: Neutralize guest payment and deposit tampering
-          const depositAmount = isStaff && isDirectDelivered
-            ? totalPrice
-            : isStaff
-            ? Math.min(totalPrice, Math.max(0, Number((input as any).depositAmount ?? 0)))
-            : 0;
-
-          const remainingBalance = isStaff && isDirectDelivered
-            ? 0
-            : Number((totalPrice - depositAmount).toFixed(2));
-
+          const { depositAmount, remainingBalance, paymentStatus } = resolveOrderPaymentFields({
+            totalPrice,
+            isStaff,
+            isDirectDelivered,
+            rawDepositAmount: (input as any).depositAmount,
+            rawPaymentStatus: (input as any).paymentStatus,
+          });
           const paymentMethod = isStaff ? ((input as any).paymentMethod || "cash") : "cash";
-
-          const paymentStatus = isStaff && isDirectDelivered
-            ? "paid"
-            : isStaff
-            ? ((input as any).paymentStatus ||
-              (depositAmount >= totalPrice && totalPrice > 0
-                ? "paid"
-                : depositAmount > 0
-                ? "partially_paid"
-                : "unpaid"))
-            : "unpaid";
 
           let created: { id: number } | undefined;
           for (let attempt = 0; attempt < 3; attempt++) {
@@ -2134,7 +2274,7 @@ router.post("/orders", async (req, res, next) => {
         return;
       }
       const effectiveUnit = item.unit || cat.unit;
-      if (effectiveUnit === "half_kilo" && cat.unit !== "kilo") {
+      if (effectiveUnit === "half_kilo" && cat.unit !== "kilo" && cat.unit !== "half_kilo") {
         res.status(409).json({ error: `الصنف ${cat.name} لا يدعم وحدة نصف كيلو` });
         return;
       }
@@ -2152,7 +2292,7 @@ router.post("/orders", async (req, res, next) => {
       const cat = fallbackCategories.find((c) => c.id === item.categoryId)!;
       const itemUnit = item.unit || cat.unit;
       let price = cat.pricePerUnit;
-      if (itemUnit === "half_kilo") {
+      if (itemUnit === "half_kilo" && cat.unit === "kilo") {
         price = cat.halfKiloPrice || Number((price / 2).toFixed(2));
       }
       return {
@@ -2166,15 +2306,22 @@ router.post("/orders", async (req, res, next) => {
     });
 
     const memTotalPrice = Number(memoryItems.reduce((sum, item) => sum + item.subtotal, 0).toFixed(2));
-    const memDeposit = isStaff && isDirectDelivered
-      ? memTotalPrice
-      : isStaff
-      ? Math.min(memTotalPrice, Math.max(0, Number((input as any).depositAmount ?? 0)))
-      : 0;
-
-    const memRemaining = isStaff && isDirectDelivered ? 0 : Number((memTotalPrice - memDeposit).toFixed(2));
+    const memPayment = resolveOrderPaymentFields({
+      totalPrice: memTotalPrice,
+      isStaff,
+      isDirectDelivered,
+      rawDepositAmount: (input as any).depositAmount,
+      rawPaymentStatus: (input as any).paymentStatus,
+    });
+    const memDeposit = memPayment.depositAmount;
+    const memRemaining = memPayment.remainingBalance;
     const memMethod = isStaff ? ((input as any).paymentMethod || "cash") : "cash";
-    const memStatus = isStaff && isDirectDelivered ? "paid" : "unpaid";
+    const memStatus = memPayment.paymentStatus;
+    const deliveredAttributionShift =
+      authUser && isStaff && isDirectDelivered
+        ? await getActiveShiftRecord(String(authUser.id))
+        : null;
+    const deliveredShiftId = deliveredAttributionShift?.id ?? null;
 
     const fallbackOrderNumber = isPosOrder
       ? await generateNextPosOrderNumber(undefined, fallbackOrders)
@@ -2454,6 +2601,7 @@ router.get("/orders/export", requirePermission("orders"), async (req, res, next)
       ),
     ];
 
+    res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", 'attachment; filename="orders-export.csv"');
     res.send("\uFEFF" + lines.join("\r\n"));
@@ -2484,6 +2632,18 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
     const affectedClosedShiftIds = new Set<number>();
     const actorLabel = authUser?.username || authUser?.firstName || "staff";
     const nonOwnerActor = !authUser || !isOwner(authUser);
+    const rateLimitPrechecked = nonOwnerActor && overridePassword !== undefined;
+    if (rateLimitPrechecked) {
+      try {
+        await enforceOverrideRateLimit(req, authUser);
+      } catch (err: any) {
+        if (err instanceof OverrideRateLimitError) {
+          res.status(429).json({ error: err.message, code: err.code });
+          return;
+        }
+        throw err;
+      }
+    }
 
     if (process.env.DATABASE_URL) {
       try {
@@ -2491,7 +2651,7 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
         const updatedCount = await db.transaction(async (tx) => {
           const activeShift =
             status === "delivered" && authUser
-              ? await getActiveShiftRecord(String(authUser.id), tx)
+              ? await getActiveShiftRecord(String(authUser.id), tx, { lock: "share" })
               : null;
           // Lock targeted orders in ascending order to prevent deadlocks
           const sortedIds = [...orderIds].sort((a, b) => a - b);
@@ -2505,7 +2665,7 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
           if (existingOrders.length === 0) return 0;
 
           if (existingOrders.some((o) => o.status === "delivered") && nonOwnerActor) {
-            await assertCollectedOrderOverride(req, authUser, overridePassword, tx);
+            await assertCollectedOrderOverride(req, authUser, overridePassword, tx, rateLimitPrechecked);
           }
 
           const matchedIds = existingOrders.map((o) => o.id);
@@ -2515,19 +2675,57 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
             .where(inArray(orderItemsTable.orderId, matchedIds));
 
           const orderMap = new Map(existingOrders.map((o) => [o.id, o]));
+          const itemCatIds = Array.from(new Set(allItems.map((i) => i.categoryId))).sort((a, b) => a - b);
+          const isTargetActiveStatus = ACTIVE_ORDER_STATUSES.includes(status as any);
+          const hasRejectedReactivation = existingOrders.some(
+            (o) => o.status === "rejected" && (status === "delivered" || isTargetActiveStatus),
+          );
+
           const regularQtyDeltaByCat = new Map<number, number>();
           const halfKiloQtyDeltaByCat = new Map<number, number>();
+          const rejectedReactivateRegByCat = new Map<number, number>();
+          const rejectedReactivateHalfByCat = new Map<number, number>();
+
+          // Pre-fetch category base units if any items exist so half_kilo categories map cleanly
+          const touchedCats =
+            itemCatIds.length > 0
+              ? await tx
+                  .select()
+                  .from(categoriesTable)
+                  .where(inArray(categoriesTable.id, itemCatIds))
+                  .orderBy(asc(categoriesTable.id))
+                  .for("update")
+              : [];
+          const touchedCatMap = new Map(touchedCats.map((c) => [c.id, c]));
 
           for (const item of allItems) {
             const order = orderMap.get(item.orderId);
             if (!order) continue;
+            const cat = touchedCatMap.get(item.categoryId);
+            const isHalfKiloBucket = item.unit === "half_kilo" && cat?.unit !== "half_kilo";
+            const qty = numberValue(item.quantity);
+
+            if (order.status === "rejected" && (status === "delivered" || isTargetActiveStatus)) {
+              if (isHalfKiloBucket) {
+                rejectedReactivateHalfByCat.set(
+                  item.categoryId,
+                  (rejectedReactivateHalfByCat.get(item.categoryId) || 0) + qty,
+                );
+              } else {
+                rejectedReactivateRegByCat.set(
+                  item.categoryId,
+                  (rejectedReactivateRegByCat.get(item.categoryId) || 0) + qty,
+                );
+              }
+            }
+
             const isToDelivered = status === "delivered" && order.status !== "delivered";
             const isFromDelivered = order.status === "delivered" && status !== "delivered";
             if (!isToDelivered && !isFromDelivered) continue;
 
             const sign = isToDelivered ? -1 : 1;
-            const delta = numberValue(item.quantity) * sign;
-            if (item.unit === "half_kilo") {
+            const delta = qty * sign;
+            if (isHalfKiloBucket) {
               halfKiloQtyDeltaByCat.set(
                 item.categoryId,
                 (halfKiloQtyDeltaByCat.get(item.categoryId) || 0) + delta,
@@ -2540,20 +2738,35 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
             }
           }
 
+          if (hasRejectedReactivation && itemCatIds.length > 0) {
+            const activeReservations = await getActiveReservations(tx, itemCatIds);
+            for (const catId of itemCatIds) {
+              const cat = touchedCatMap.get(catId);
+              if (!cat) continue;
+              const resData = activeReservations.get(catId) || { regular: 0, halfKilo: 0 };
+              const rejReg = rejectedReactivateRegByCat.get(catId) || 0;
+              const rejHalf = rejectedReactivateHalfByCat.get(catId) || 0;
+
+              if (rejReg > 0 && rejReg + resData.regular > numberValue(cat.stockQuantity)) {
+                throw new InsufficientStockError(
+                  `المخزون المتاح (بعد الحجوزات) من "${cat.name}" غير كافٍ لإعادة تفعيل الطلبات المرفوضة.`,
+                );
+              }
+              if (rejHalf > 0 && rejHalf + resData.halfKilo > numberValue(cat.halfKiloStock)) {
+                throw new InsufficientStockError(
+                  `المخزون المتاح لنصف كيلو "${cat.name}" غير كافٍ لإعادة تفعيل الطلبات المرفوضة.`,
+                );
+              }
+            }
+          }
+
           // Lock affected categories in ascending order
           const affectedCatIds = Array.from(
             new Set([...regularQtyDeltaByCat.keys(), ...halfKiloQtyDeltaByCat.keys()]),
           ).sort((a, b) => a - b);
 
           if (affectedCatIds.length > 0) {
-            const lockedCats = await tx
-              .select()
-              .from(categoriesTable)
-              .where(inArray(categoriesTable.id, affectedCatIds))
-              .orderBy(asc(categoriesTable.id))
-              .for("update");
-
-            const lockedCatMap = new Map(lockedCats.map((c) => [c.id, c]));
+            const lockedCatMap = touchedCatMap;
 
             // INV-03: Check sufficiency before decrementing
             for (const catId of affectedCatIds) {
@@ -2780,6 +2993,18 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
     const actorLabel = authUser?.username || authUser?.firstName || "staff";
     const nonOwnerActor = !authUser || !isOwner(authUser);
     const shiftIdsToRecalc = new Set<number>();
+    const rateLimitPrechecked = nonOwnerActor && overridePassword !== undefined;
+    if (rateLimitPrechecked) {
+      try {
+        await enforceOverrideRateLimit(req, authUser);
+      } catch (err: any) {
+        if (err instanceof OverrideRateLimitError) {
+          res.status(429).json({ error: err.message, code: err.code });
+          return;
+        }
+        throw err;
+      }
+    }
 
     if (process.env.DATABASE_URL) {
       try {
@@ -2795,7 +3020,7 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
         const updated = await db.transaction(async (tx) => {
           const activeShift =
             input.status === "delivered" && authUser
-              ? await getActiveShiftRecord(String(authUser.id), tx)
+              ? await getActiveShiftRecord(String(authUser.id), tx, { lock: "share" })
               : null;
           // INV-02: Lock order with FOR UPDATE
           const [existingOrder] = await tx
@@ -2831,7 +3056,7 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
           }
 
           if (existingOrder.status === "delivered" && nonOwnerActor) {
-            await assertCollectedOrderOverride(req, authUser, overridePassword, tx);
+            await assertCollectedOrderOverride(req, authUser, overridePassword, tx, rateLimitPrechecked);
             orderPatch.notes = appendOverrideAuditNote(
               orderPatch.notes !== undefined ? orderPatch.notes : existingOrder.notes,
               actorLabel,
@@ -2879,7 +3104,6 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
 
             const hasExplicitPaymentPatch =
               (input as any).depositAmount !== undefined ||
-              (input as any).remainingBalance !== undefined ||
               (input as any).paymentStatus !== undefined;
             if (!hasExplicitPaymentPatch) {
               orderPatch.depositAmount = total.toFixed(2);
@@ -2904,27 +3128,37 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
                 : [];
 
             const lockedCatMap = new Map(lockedCats.map((c) => [c.id, c]));
+            const activeReservations =
+              existingOrder.status === "rejected" && catIds.length > 0
+                ? await getActiveReservations(tx, catIds)
+                : new Map<number, { regular: number; halfKilo: number }>();
+
             const regularQtyByCat = new Map<number, number>();
             const halfKiloQtyByCat = new Map<number, number>();
             for (const item of items) {
               const qty = numberValue(item.quantity);
-              if (item.unit === "half_kilo") {
+              const cat = lockedCatMap.get(item.categoryId);
+              if (item.unit === "half_kilo" && cat?.unit !== "half_kilo") {
                 halfKiloQtyByCat.set(item.categoryId, (halfKiloQtyByCat.get(item.categoryId) || 0) + qty);
               } else {
                 regularQtyByCat.set(item.categoryId, (regularQtyByCat.get(item.categoryId) || 0) + qty);
               }
             }
 
-            // INV-03: Verify aggregated physical stock before decrementing
+            // INV-03: Verify aggregated physical stock (and reservations if coming from rejected) before decrementing
             for (const catId of catIds) {
               const cat = lockedCatMap.get(catId);
               if (!cat) continue;
               const reqHalf = halfKiloQtyByCat.get(catId) || 0;
               const reqReg = regularQtyByCat.get(catId) || 0;
-              if (reqHalf > 0 && numberValue(cat.halfKiloStock) < reqHalf) {
+              const resData =
+                existingOrder.status === "rejected"
+                  ? activeReservations.get(catId) || { regular: 0, halfKilo: 0 }
+                  : { regular: 0, halfKilo: 0 };
+              if (reqHalf > 0 && numberValue(cat.halfKiloStock) - resData.halfKilo < reqHalf) {
                 throw new InsufficientStockError(`المخزون الفعلي لنصف كيلو ${cat.name} غير كافٍ لإتمام التسليم`);
               }
-              if (reqReg > 0 && numberValue(cat.stockQuantity) < reqReg) {
+              if (reqReg > 0 && numberValue(cat.stockQuantity) - resData.regular < reqReg) {
                 throw new InsufficientStockError(`المخزون الفعلي من ${cat.name} غير كافٍ لإتمام التسليم`);
               }
             }
@@ -2947,6 +3181,52 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
                     stockQuantity: sql`(${categoriesTable.stockQuantity}::numeric - ${reqReg})::numeric(10,2)`,
                   })
                   .where(eq(categoriesTable.id, catId));
+              }
+            }
+          } else if (
+            existingOrder.status === "rejected" &&
+            input.status !== undefined &&
+            ACTIVE_ORDER_STATUSES.includes(input.status as any)
+          ) {
+            const items = await tx
+              .select()
+              .from(orderItemsTable)
+              .where(eq(orderItemsTable.orderId, orderId));
+
+            const catIds = Array.from(new Set(items.map((i) => i.categoryId))).sort((a, b) => a - b);
+            const lockedCats =
+              catIds.length > 0
+                ? await tx
+                    .select()
+                    .from(categoriesTable)
+                    .where(inArray(categoriesTable.id, catIds))
+                    .orderBy(asc(categoriesTable.id))
+                    .for("update")
+                : [];
+            const lockedCatMap = new Map(lockedCats.map((c) => [c.id, c]));
+            const activeReservations = catIds.length > 0 ? await getActiveReservations(tx, catIds) : new Map();
+            const regularQtyByCat = new Map<number, number>();
+            const halfKiloQtyByCat = new Map<number, number>();
+            for (const item of items) {
+              const qty = numberValue(item.quantity);
+              const cat = lockedCatMap.get(item.categoryId);
+              if (item.unit === "half_kilo" && cat?.unit !== "half_kilo") {
+                halfKiloQtyByCat.set(item.categoryId, (halfKiloQtyByCat.get(item.categoryId) || 0) + qty);
+              } else {
+                regularQtyByCat.set(item.categoryId, (regularQtyByCat.get(item.categoryId) || 0) + qty);
+              }
+            }
+            for (const catId of catIds) {
+              const cat = lockedCatMap.get(catId);
+              if (!cat) continue;
+              const resData = activeReservations.get(catId) || { regular: 0, halfKilo: 0 };
+              const reqHalf = halfKiloQtyByCat.get(catId) || 0;
+              const reqReg = regularQtyByCat.get(catId) || 0;
+              if (reqHalf > 0 && reqHalf + resData.halfKilo > numberValue(cat.halfKiloStock)) {
+                throw new InsufficientStockError(`المخزون المتاح لنصف كيلو ${cat.name} غير كافٍ لإعادة تفعيل الطلب`);
+              }
+              if (reqReg > 0 && reqReg + resData.regular > numberValue(cat.stockQuantity)) {
+                throw new InsufficientStockError(`المخزون المتاح من ${cat.name} غير كافٍ لإعادة تفعيل الطلب`);
               }
             }
           } else if (existingOrder.status === "delivered" && input.status !== undefined && input.status !== "delivered") {
@@ -3013,6 +3293,10 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
             shiftIdsToRecalc.add(existingOrder.shiftId);
           }
 
+          if (Object.keys(orderPatch).length === 0) {
+            throw new OrderValidationError("لا توجد حقول صالحة للتحديث");
+          }
+
           const [upd] = await tx
             .update(ordersTable)
             .set(orderPatch)
@@ -3070,9 +3354,26 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
       return;
     }
 
+    if (
+      input.customerName === undefined &&
+      input.phoneNumber === undefined &&
+      input.pickupDate === undefined &&
+      input.pickupTime === undefined &&
+      input.notes === undefined &&
+      input.status === undefined &&
+      input.deliveryMethod === undefined &&
+      input.deliveryAddress === undefined &&
+      (input as any).depositAmount === undefined &&
+      (input as any).paymentStatus === undefined &&
+      (input as any).paymentMethod === undefined
+    ) {
+      res.status(400).json({ error: "لا توجد حقول صالحة للتحديث" });
+      return;
+    }
+
     if (order.status === "delivered" && nonOwnerActor) {
       try {
-        await assertCollectedOrderOverride(req, authUser, overridePassword);
+        await assertCollectedOrderOverride(req, authUser, overridePassword, undefined, rateLimitPrechecked);
       } catch (err: any) {
         if (err instanceof OverrideForbiddenError) {
           res.status(403).json({ error: err.message, code: err.code });
@@ -3158,7 +3459,6 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
       order.shiftId = memActiveShift?.id ?? null;
       const hasExplicitPaymentPatch =
         (input as any).depositAmount !== undefined ||
-        (input as any).remainingBalance !== undefined ||
         (input as any).paymentStatus !== undefined;
       if (!hasExplicitPaymentPatch) {
         order.depositAmount = order.totalPrice;
@@ -3216,9 +3516,19 @@ router.get("/dashboard/analytics", requirePermission("analytics"), async (req, r
   try {
     res.setHeader("Cache-Control", "no-store");
 
-    const timeframe = typeof req.query.timeframe === "string" ? req.query.timeframe : "all";
+    const timeframe = typeof req.query.timeframe === "string" && req.query.timeframe.trim()
+      ? req.query.timeframe.trim()
+      : "all";
+    if (!VALID_ANALYTICS_TIMEFRAMES.has(timeframe)) {
+      res.status(400).json({ error: "نطاق الموعد غير صالح" });
+      return;
+    }
     const rawDate = typeof req.query.date === "string" ? req.query.date.trim() : "";
-    const dateFilter = rawDate ? toDateString(rawDate) : undefined;
+    if (rawDate && !STRICT_ISO_DATE_REGEX.test(rawDate)) {
+      res.status(400).json({ error: "صيغة التاريخ غير صالحة" });
+      return;
+    }
+    const dateFilter = rawDate || undefined;
     const statusMode = typeof req.query.statusMode === "string" ? req.query.statusMode : "confirmed";
     const orders = await listOrderRecords({
       limit: 5000,
@@ -3430,7 +3740,10 @@ router.post("/shifts/end", requirePermission("orders"), async (req, res, next) =
       res.status(401).json({ error: "تسجيل الدخول مطلوب" });
       return;
     }
-    const notes = typeof req.body?.notes === "string" ? req.body.notes : undefined;
+    const notes =
+      typeof req.body?.notes === "string"
+        ? sanitizeTextInput(req.body.notes, 500, { allowNewlines: true }) || undefined
+        : undefined;
     const shift = await endShiftForUser(String(user.id), notes);
     res.json({ shift });
   } catch (error) {
@@ -3459,7 +3772,10 @@ router.post("/shifts/:shiftId/force-end", requireOwner(), async (req, res, next)
       res.status(400).json({ error: "معرف الوردية غير صالح" });
       return;
     }
-    const notes = typeof req.body?.notes === "string" ? req.body.notes : undefined;
+    const notes =
+      typeof req.body?.notes === "string"
+        ? sanitizeTextInput(req.body.notes, 500, { allowNewlines: true }) || undefined
+        : undefined;
     const shift = await forceEndShiftById(shiftId, notes);
     res.json({ shift });
   } catch (error) {
@@ -3483,8 +3799,18 @@ router.get("/staff/users/:userId/revenue-profile", requireOwner(), async (req, r
       res.status(400).json({ error: "معرف الموظف مطلوب" });
       return;
     }
-    const timeframe = typeof req.query.timeframe === "string" ? req.query.timeframe : "all";
+    const timeframe = typeof req.query.timeframe === "string" && req.query.timeframe.trim()
+      ? req.query.timeframe.trim()
+      : "all";
+    if (!VALID_ANALYTICS_TIMEFRAMES.has(timeframe)) {
+      res.status(400).json({ error: "نطاق الموعد غير صالح" });
+      return;
+    }
     const date = typeof req.query.date === "string" && req.query.date.trim() ? req.query.date.trim() : undefined;
+    if (date && !STRICT_ISO_DATE_REGEX.test(date)) {
+      res.status(400).json({ error: "صيغة التاريخ غير صالحة" });
+      return;
+    }
     const profile = await getEmployeeRevenueProfile(userId, { timeframe, date });
     res.json(profile);
   } catch (error) {

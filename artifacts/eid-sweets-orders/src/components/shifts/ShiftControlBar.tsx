@@ -100,18 +100,47 @@ function formatElapsedDuration(startedAtIso: string, nowMs: number): string {
   return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
 }
 
+class ShiftFetchError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function startShiftRequest(): Promise<{ shift: StaffShiftSummary }> {
+  const res = await fetch('/api/shifts/start', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getStaffAuthHeaders(),
+    },
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to start shift');
+  }
+  return data as { shift: StaffShiftSummary };
+}
+
 export function useMyActiveShift(enabled: boolean) {
   return useQuery<{ activeShift: StaffShiftSummary | null }>({
     queryKey: ['/api/shifts/me'],
     enabled,
-    refetchInterval: 15_000,
+    refetchInterval: (query) => {
+      const err = query.state.error as ShiftFetchError | null;
+      if (err && (err.status === 401 || err.status === 403)) return false;
+      return 15_000;
+    },
     queryFn: async () => {
       const res = await fetch('/api/shifts/me', {
         headers: getStaffAuthHeaders(),
         credentials: 'include',
       });
       if (!res.ok) {
-        throw new Error('Failed to load active shift');
+        const data = await res.json().catch(() => ({}));
+        throw new ShiftFetchError(data.error || 'Failed to load active shift', res.status);
       }
       return res.json();
     },
@@ -141,21 +170,7 @@ export function ShiftHeaderButton({
   }, [activeShift?.id]);
 
   const startMutation = useMutation({
-    mutationFn: async () => {
-      const res = await fetch('/api/shifts/start', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getStaffAuthHeaders(),
-        },
-        credentials: 'include',
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to start shift');
-      }
-      return data as { shift: StaffShiftSummary };
-    },
+    mutationFn: startShiftRequest,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/shifts/me'] });
       queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
@@ -194,6 +209,7 @@ export function ShiftHeaderButton({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (modalOpen && endMutation.isPending) return;
+        endMutation.reset();
         setModalOpen(false);
         setClosedReceipt(null);
       }
@@ -206,13 +222,30 @@ export function ShiftHeaderButton({
     return null;
   }
 
+  if (shiftQuery.isError) {
+    return (
+      <button
+        type="button"
+        data-testid="button-shift-retry"
+        onClick={() => shiftQuery.refetch()}
+        title={(shiftQuery.error as Error)?.message || undefined}
+        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-destructive/40 bg-destructive/10 px-2 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs font-bold text-destructive hover:bg-destructive/15"
+      >
+        <span>{language === 'ar' ? 'تعذر تحميل الوردية · إعادة' : 'Shift error · Retry'}</span>
+      </button>
+    );
+  }
+
   return (
     <>
       {activeShift ? (
         <button
           type="button"
           data-testid="button-active-shift"
-          onClick={() => setModalOpen(true)}
+          onClick={() => {
+            endMutation.reset();
+            setModalOpen(true);
+          }}
           title={t('shiftHandoverTitle')}
           className="inline-flex shrink-0 items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-xl border border-emerald-600/35 bg-emerald-500/12 px-2 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs font-bold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20 active:scale-95 transition-all"
         >
@@ -227,26 +260,36 @@ export function ShiftHeaderButton({
           </span>
         </button>
       ) : (
-        <button
-          type="button"
-          data-testid="button-start-shift"
-          disabled={startMutation.isPending}
-          title={startMutation.isError ? (startMutation.error as Error).message : undefined}
-          onClick={() => startMutation.mutate()}
-          className={`inline-flex shrink-0 items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-xl border px-2 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs font-bold active:scale-95 transition-all disabled:opacity-50 ${
-            startMutation.isError
-              ? 'border-destructive/50 bg-destructive/15 text-destructive hover:bg-destructive/20'
-              : 'border-amber-600/35 bg-amber-500/15 text-amber-900 dark:text-amber-300 hover:bg-amber-500/25'
-          }`}
-        >
-          {startMutation.isPending ? (
-            <Loader2 size={14} className="animate-spin shrink-0" />
-          ) : (
-            <Play size={13} className="fill-current shrink-0" />
+        <div className="inline-flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="button-start-shift"
+            disabled={startMutation.isPending}
+            title={startMutation.isError ? (startMutation.error as Error).message : undefined}
+            onClick={() => startMutation.mutate()}
+            className={`inline-flex shrink-0 items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-xl border px-2 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs font-bold active:scale-95 transition-all disabled:opacity-50 ${
+              startMutation.isError
+                ? 'border-destructive/50 bg-destructive/15 text-destructive hover:bg-destructive/20'
+                : 'border-amber-600/35 bg-amber-500/15 text-amber-900 dark:text-amber-300 hover:bg-amber-500/25'
+            }`}
+          >
+            {startMutation.isPending ? (
+              <Loader2 size={14} className="animate-spin shrink-0" />
+            ) : (
+              <Play size={13} className="fill-current shrink-0" />
+            )}
+            <span className="hidden sm:inline">{t('startShift')}</span>
+            <span className="sm:hidden">{language === 'ar' ? 'وردية' : 'Shift'}</span>
+          </button>
+          {startMutation.isError && (
+            <span
+              data-testid="text-start-shift-error"
+              className="hidden md:inline max-w-[180px] truncate text-[11px] font-semibold text-destructive"
+            >
+              {(startMutation.error as Error).message}
+            </span>
           )}
-          <span className="hidden sm:inline">{t('startShift')}</span>
-          <span className="sm:hidden">{language === 'ar' ? 'وردية' : 'Shift'}</span>
-        </button>
+        </div>
       )}
 
       {/* Active Shift Summary & Handover Modal */}
@@ -257,6 +300,7 @@ export function ShiftHeaderButton({
           dir={language === 'ar' ? 'rtl' : 'ltr'}
           onClick={(e) => {
             if (e.target === e.currentTarget && !endMutation.isPending) {
+              endMutation.reset();
               setModalOpen(false);
             }
           }}
@@ -281,7 +325,10 @@ export function ShiftHeaderButton({
                 type="button"
                 disabled={endMutation.isPending}
                 aria-label={t('cancel')}
-                onClick={() => setModalOpen(false)}
+                onClick={() => {
+                  endMutation.reset();
+                  setModalOpen(false);
+                }}
                 className="rounded-xl border border-border p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
               >
                 <X size={16} />
@@ -332,6 +379,7 @@ export function ShiftHeaderButton({
               </label>
               <textarea
                 rows={2}
+                maxLength={500}
                 value={handoverNotes}
                 onChange={(e) => setHandoverNotes(e.target.value)}
                 placeholder={language === 'ar' ? 'أي ملاحظات عن العهدة أو تسليمات اليوم...' : 'Optional handover notes...'}
@@ -349,7 +397,10 @@ export function ShiftHeaderButton({
               <button
                 type="button"
                 disabled={endMutation.isPending}
-                onClick={() => setModalOpen(false)}
+                onClick={() => {
+                  endMutation.reset();
+                  setModalOpen(false);
+                }}
                 className="flex-1 rounded-xl border border-border py-2.5 text-xs font-bold text-foreground hover:bg-muted"
               >
                 {t('cancel')}
@@ -431,25 +482,14 @@ export function ShiftReminderBanner({
   const [dismissed, setDismissed] = useState(false);
   const shiftQuery = useMyActiveShift(canOrder);
   const startMutation = useMutation({
-    mutationFn: async () => {
-      const res = await fetch('/api/shifts/start', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getStaffAuthHeaders(),
-        },
-        credentials: 'include',
-      });
-      if (!res.ok) throw new Error('Failed to start shift');
-      return res.json();
-    },
+    mutationFn: startShiftRequest,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/shifts/me'] });
       queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
     },
   });
 
-  if (!canOrder || dismissed || shiftQuery.isLoading || shiftQuery.data?.activeShift) {
+  if (!canOrder || dismissed || shiftQuery.isLoading || shiftQuery.isError || shiftQuery.data?.activeShift) {
     return null;
   }
 

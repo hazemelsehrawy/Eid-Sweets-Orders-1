@@ -232,10 +232,10 @@ export interface FallbackUser {
   id: number;
   username: string;
   fullName: string;
-  email: string;
+  email: string | null;
   passwordHash: string;
   role: "owner" | "staff";
-  status: "approved" | "pending";
+  status: "approved" | "pending" | "rejected";
   staffAccess: boolean;
   permissions: StaffPermission[];
   tokenVersion?: number;

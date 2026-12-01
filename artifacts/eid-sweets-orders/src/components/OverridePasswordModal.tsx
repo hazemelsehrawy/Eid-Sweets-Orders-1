@@ -157,8 +157,10 @@ export function OverridePasswordPromptModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!password.trim() || isSubmitting || isRateLimited) return;
-    onConfirm(password.trim(), reason.trim());
+    const submitted = password.trim();
+    if (!submitted || isSubmitting || isRateLimited) return;
+    setPassword('');
+    onConfirm(submitted, reason.trim());
   };
 
   return createPortal(
@@ -379,6 +381,7 @@ export function OverridePasswordSettingsCard({
   });
 
   const isConfigured = Boolean(statusQuery.data?.isConfigured);
+  const isBusy = saveMutation.isPending || clearMutation.isPending;
   const updatedAtLabel = (() => {
     const raw = statusQuery.data?.updatedAt;
     if (!raw) return '';
@@ -395,6 +398,7 @@ export function OverridePasswordSettingsCard({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBusy) return;
     setFeedback(null);
     const trimmed = newPassword.trim();
     if (trimmed.length < 6) {
@@ -443,12 +447,24 @@ export function OverridePasswordSettingsCard({
         <span
           data-testid="badge-override-password-status"
           className={`shrink-0 rounded-full px-3 py-1 text-xs font-bold ${
-            isConfigured
+            statusQuery.isLoading
+              ? 'bg-muted text-muted-foreground'
+              : statusQuery.isError
+              ? 'bg-destructive/15 text-destructive'
+              : isConfigured
               ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
               : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
           }`}
         >
-          {isConfigured
+          {statusQuery.isLoading
+            ? language === 'ar'
+              ? 'جاري التحقق...'
+              : 'Checking...'
+            : statusQuery.isError
+            ? language === 'ar'
+              ? 'تعذر التحقق'
+              : 'Status Error'
+            : isConfigured
             ? language === 'ar'
               ? 'مفعّلة'
               : 'Active'
@@ -478,10 +494,13 @@ export function OverridePasswordSettingsCard({
           <input
             type="password"
             required
+            minLength={6}
+            maxLength={64}
+            autoComplete="new-password"
             data-testid="input-admin-set-override-password"
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
-            placeholder={language === 'ar' ? '4 أحرف أو أرقام فأكثر' : 'Min 4 chars / digits'}
+            placeholder={language === 'ar' ? '6 أحرف أو أرقام فأكثر' : 'Min 6 chars / digits'}
             className="w-full rounded-xl border border-input bg-background px-3.5 py-2 text-sm outline-none focus:ring-2 focus:ring-primary"
           />
         </div>
@@ -492,6 +511,9 @@ export function OverridePasswordSettingsCard({
           <input
             type="password"
             required
+            minLength={6}
+            maxLength={64}
+            autoComplete="new-password"
             data-testid="input-admin-confirm-override-password"
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
@@ -504,7 +526,7 @@ export function OverridePasswordSettingsCard({
           <button
             type="submit"
             data-testid="button-save-override-password"
-            disabled={saveMutation.isPending}
+            disabled={isBusy}
             className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-primary-foreground shadow-xs hover:bg-primary/90 disabled:opacity-50"
           >
             {saveMutation.isPending ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
@@ -523,8 +545,9 @@ export function OverridePasswordSettingsCard({
             <button
               type="button"
               data-testid="button-clear-override-password"
-              disabled={clearMutation.isPending}
+              disabled={isBusy}
               onClick={() => {
+                if (isBusy) return;
                 const ok = window.confirm(
                   language === 'ar'
                     ? 'هل تريد إلغاء كلمة المرور؟ عند الإلغاء لن يتمكن أي موظف من تعديل الطلبات المستلمة حتى تعيّن كلمة جديدة.'

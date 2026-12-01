@@ -25,9 +25,11 @@ describe("Security Hardening & Anti-Bot Suite", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     delete process.env.TURNSTILE_SECRET_KEY;
+    delete process.env.VERCEL;
+    delete process.env.TRUST_X_REAL_IP;
   });
 
-  it("extracts client IP safely from x-real-ip or Express req.ip, rejecting spoofed XFF strings", () => {
+  it("extracts client IP safely: ignores spoofable x-real-ip unless VERCEL/TRUST_X_REAL_IP is enabled", () => {
     const reqRealIp = {
       headers: {
         "x-real-ip": "203.0.113.5",
@@ -36,7 +38,11 @@ describe("Security Hardening & Anti-Bot Suite", () => {
       ip: "10.0.0.2",
       socket: { remoteAddress: "127.0.0.1" },
     } as any;
+    expect(extractClientIp(reqRealIp)).toBe("10.0.0.2");
+
+    process.env.VERCEL = "1";
     expect(extractClientIp(reqRealIp)).toBe("203.0.113.5");
+    delete process.env.VERCEL;
 
     const reqExpressIp = {
       headers: { "x-forwarded-for": "203.0.113.5, 10.0.0.1" },
@@ -672,5 +678,259 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     const ids = filtered.body.map((o: { id: number }) => o.id);
     expect(ids).toContain(cashierOrder.body.id);
     expect(ids).not.toContain(guestOrder.body.id);
+  });
+
+  it("enforces staff RBAC PII redaction, 401/403 matrix, multiline overrideReason flattening, and query/patch 400 validation", async () => {
+    const ownerToken = createSessionToken(1);
+    const invId = 9921;
+    const anaId = 9922;
+    const ordId = 9923;
+    fallbackUsers.push(
+      {
+        id: invId,
+        username: "rbac_inv",
+        fullName: "موظف مخزون",
+        email: "rbac_inv@test.local",
+        passwordHash: hashPassword("StaffSecret123"),
+        role: "staff",
+        status: "approved",
+        staffAccess: true,
+        permissions: ["inventory"],
+        tokenVersion: 1,
+      },
+      {
+        id: anaId,
+        username: "rbac_ana",
+        fullName: "محلل بيانات",
+        email: "rbac_ana@test.local",
+        passwordHash: hashPassword("StaffSecret123"),
+        role: "staff",
+        status: "approved",
+        staffAccess: true,
+        permissions: ["analytics"],
+        tokenVersion: 1,
+      },
+      {
+        id: ordId,
+        username: "rbac_ord",
+        fullName: "موظف طلبات",
+        email: "rbac_ord@test.local",
+        passwordHash: hashPassword("StaffSecret123"),
+        role: "staff",
+        status: "approved",
+        staffAccess: true,
+        permissions: ["orders"],
+        tokenVersion: 1,
+      },
+    );
+
+    const invToken = createSessionToken(invId, undefined, 1);
+    const anaToken = createSessionToken(anaId, undefined, 1);
+    const ordToken = createSessionToken(ordId, undefined, 1);
+
+    // Unauthenticated 401 matrix
+    expect((await request(app).get("/shifts/me")).status).toBe(401);
+    expect((await request(app).post("/orders/bulk-status").send({ orderIds: [1], status: "accepted" })).status).toBe(401);
+
+    // RBAC 403 matrix
+    expect((await request(app).get("/customers").set("x-staff-session", anaToken)).status).toBe(403);
+    expect((await request(app).get("/orders").set("x-staff-session", anaToken)).status).toBe(403);
+    expect((await request(app).post("/categories").set("x-staff-session", ordToken).send({
+      name: "مرفوض",
+      unit: "kilo",
+      pricePerUnit: 100,
+      stockQuantity: 10,
+    })).status).toBe(403);
+    expect((await request(app).get("/staff/users").set("x-staff-session", ordToken)).status).toBe(403);
+
+    // Inventory-only staff gets PII-redacted orders (items preserved for StockDemandPage)
+    const invOrders = await request(app).get("/orders").set("x-staff-session", invToken);
+    expect(invOrders.status).toBe(200);
+    expect(Array.isArray(invOrders.body)).toBe(true);
+    if (invOrders.body.length > 0) {
+      expect(invOrders.body[0].customerName).toBe("عميل");
+      expect(invOrders.body[0].phoneNumber).toBe("");
+      expect(invOrders.body[0].totalPrice).toBe(0);
+      expect(Array.isArray(invOrders.body[0].items)).toBe(true);
+    }
+
+    // Invalid date query & empty PATCH return 400
+    expect((await request(app).get("/orders?date=not-a-date").set("x-staff-session", ownerToken)).status).toBe(400);
+    expect((await request(app).get("/dashboard/analytics?date=bad").set("x-staff-session", ownerToken)).status).toBe(400);
+
+    // Set override password and test multiline overrideReason audit survival
+    await request(app).put("/staff/override-password").set("x-staff-session", ownerToken).send({ newPassword: "889900" });
+    const createdDeliv = await request(app)
+      .post("/orders")
+      .set("x-staff-session", ownerToken)
+      .send({
+        customerName: "عميل التدقيق",
+        phoneNumber: "01055566677",
+        pickupDate: "2026-04-17",
+        pickupTime: "10:00 م",
+        createdBy: "admin",
+        status: "delivered",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(createdDeliv.status).toBe(201);
+    const delivId = createdDeliv.body.id;
+
+    expect((await request(app).patch(`/orders/${delivId}`).set("x-staff-session", ownerToken).send({})).status).toBe(400);
+
+    const multilinePatch = await request(app)
+      .patch(`/orders/${delivId}`)
+      .set("x-staff-session", ordToken)
+      .send({
+        notes: "تم التسليم",
+        overridePassword: "889900",
+        overrideReason: "سطر أول\nسطر ثاني",
+      });
+    expect(multilinePatch.status).toBe(200);
+    expect(multilinePatch.body.notes).toContain("[تعديل بعد الاستلام بواسطة @rbac_ord");
+    expect(multilinePatch.body.notes).toContain("سطر أول سطر ثاني]");
+
+    const wipeAfter = await request(app)
+      .patch(`/orders/${delivId}`)
+      .set("x-staff-session", ordToken)
+      .send({
+        notes: "",
+        overridePassword: "889900",
+        overrideReason: "تأكيد",
+      });
+    expect(wipeAfter.status).toBe(200);
+    expect(wipeAfter.body.notes).toContain("سطر أول سطر ثاني");
+    expect(wipeAfter.body.notes).toContain("تأكيد");
+
+    // Payment reconciliation on POST & PATCH
+    const payCheckPost = await request(app)
+      .post("/orders")
+      .set("x-staff-session", ordToken)
+      .send({
+        customerName: "عميل السداد",
+        phoneNumber: "01055566688",
+        pickupDate: "2026-04-18",
+        pickupTime: "09:00 م",
+        createdBy: "admin",
+        depositAmount: 0,
+        paymentStatus: "paid",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(payCheckPost.status).toBe(201);
+    expect(payCheckPost.body.depositAmount).toBe(0);
+    expect(payCheckPost.body.paymentStatus).toBe("unpaid");
+
+    const settlePatch = await request(app)
+      .patch(`/orders/${payCheckPost.body.id}`)
+      .set("x-staff-session", ordToken)
+      .send({ status: "delivered", remainingBalance: 0 });
+    expect(settlePatch.status).toBe(200);
+    expect(settlePatch.body.paymentStatus).toBe("paid");
+    expect(settlePatch.body.remainingBalance).toBe(0);
+
+    // half_kilo category creation and ordering succeeds
+    const halfCatRes = await request(app)
+      .post("/categories")
+      .set("x-staff-session", ownerToken)
+      .send({
+        name: "صنف نصف كيلو خاص",
+        unit: "half_kilo",
+        pricePerUnit: 140,
+        stockQuantity: 25,
+      });
+    expect(halfCatRes.status).toBe(201);
+    const halfOrderRes = await request(app)
+      .post("/orders")
+      .set("x-staff-session", ordToken)
+      .send({
+        customerName: "عميل نصف كيلو",
+        phoneNumber: "01077788899",
+        pickupDate: "2026-04-18",
+        pickupTime: "08:00 م",
+        createdBy: "admin",
+        items: [{ categoryId: halfCatRes.body.id, quantity: 2, unit: "half_kilo" }],
+      });
+    expect(halfOrderRes.status).toBe(201);
+    expect(halfOrderRes.body.totalPrice).toBe(280);
+
+    // Override password rate-limiting check (OVERRIDE_RATE_LIMITED)
+    let hitRateLimit = false;
+    for (let i = 0; i < 8; i++) {
+      const rlRes = await request(app)
+        .patch(`/orders/${delivId}`)
+        .set("x-staff-session", ordToken)
+        .set("x-test-enforce-ratelimit", "1")
+        .send({ notes: "attempt", overridePassword: "wrong-pin-attempt" });
+      if (rlRes.status === 429) {
+        expect(rlRes.body.code).toBe("OVERRIDE_RATE_LIMITED");
+        hitRateLimit = true;
+        break;
+      }
+    }
+    expect(hitRateLimit).toBe(true);
+
+    for (const id of [invId, anaId, ordId]) {
+      const idx = fallbackUsers.findIndex((u) => u.id === id);
+      if (idx >= 0) fallbackUsers.splice(idx, 1);
+    }
+  });
+
+  it("rejects duplicate registration emails and enforces change-password validation & old-session revocation", async () => {
+    const ownerToken = createSessionToken(1);
+    const staffId = 9924;
+    fallbackUsers.push({
+      id: staffId,
+      username: "pw_staff",
+      fullName: "موظف كلمة المرور",
+      email: "dup_email@test.local",
+      passwordHash: hashPassword("OldPass123"),
+      role: "staff",
+      status: "approved",
+      staffAccess: true,
+      permissions: ["orders"],
+      tokenVersion: 1,
+    });
+    const oldToken = createSessionToken(staffId, undefined, 1);
+
+    // Duplicate email rejected even with different username
+    const dupReg = await request(app).post("/staff/register").send({
+      fullName: "شخص آخر",
+      username: "other_user_name",
+      email: "DUP_EMAIL@test.local",
+      password: "Password123",
+    });
+    expect(dupReg.status).toBe(409);
+
+    // Wrong current password rejected
+    const wrongCurrent = await request(app)
+      .post("/staff/change-password")
+      .set("x-staff-session", oldToken)
+      .send({ currentPassword: "WrongPassword", newPassword: "NewPassword123" });
+    expect(wrongCurrent.status).toBe(400);
+
+    // Valid password change rotates session and invalidates old token
+    const okChange = await request(app)
+      .post("/staff/change-password")
+      .set("x-staff-session", oldToken)
+      .send({ currentPassword: "OldPass123", newPassword: "NewPassword123" });
+    expect(okChange.status).toBe(200);
+
+    const oldAccess = await request(app)
+      .get("/staff/access")
+      .set("x-staff-session", oldToken);
+    expect(oldAccess.status).toBe(200);
+    expect(oldAccess.body.staffAccess).toBe(false);
+    expect((await request(app).get("/orders").set("x-staff-session", oldToken)).status).toBe(401);
+
+    // Verify new password can log in
+    const relogin = await request(app).post("/staff/login").send({
+      username: "pw_staff",
+      password: "NewPassword123",
+      role: "staff",
+    });
+    expect(relogin.status).toBe(200);
+    expect(ownerToken).toBeTruthy();
+
+    const idx = fallbackUsers.findIndex((u) => u.id === staffId);
+    if (idx >= 0) fallbackUsers.splice(idx, 1);
   });
 });

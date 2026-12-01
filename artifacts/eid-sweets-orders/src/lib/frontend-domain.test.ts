@@ -3,7 +3,7 @@ import { getHijriDateInfo, formatDualDate, getUpcomingEidMilestones } from "./hi
 import { playOrderChime, unlockAudioContext } from "./audio";
 import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams } from "./format";
 import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from "./cart";
-import { aggregateKitchenItems, isCashierOrder, sanitizeCsvCell } from "./admin-helpers";
+import { aggregateKitchenItems, formatReceiptPickupTime, isCashierOrder, sanitizeCsvCell } from "./admin-helpers";
 import { getWhatsAppLink } from "./whatsapp";
 import { copy } from "../locales";
 import {
@@ -13,6 +13,7 @@ import {
   classifyCustomerSegment,
   filterCustomersBySegment,
   getCustomerSelectionKey,
+  compileBroadcastMessage,
   type CustomerSummary,
 } from "../components/marketing/WhatsAppBroadcastModal";
 
@@ -286,7 +287,7 @@ describe("Cart Sanitization, Half-Kilo Parity, Hijri Boundaries & WhatsApp", () 
 
   it("neutralizes CSV formula triggers and escapes double quotes", () => {
     expect(sanitizeCsvCell("=CMD('calc')")).toBe(`"'=CMD('calc')"`);
-    expect(sanitizeCsvCell(" +SUM(A1)")).toBe(`"' +SUM(A1)"`);
+    expect(sanitizeCsvCell(" +SUM(A1)")).toBe(`"'+SUM(A1)"`);
     expect(sanitizeCsvCell("-100")).toBe(`"'-100"`);
     expect(sanitizeCsvCell("@eval")).toBe(`"'@eval"`);
     expect(sanitizeCsvCell('كعك "ملبن"')).toBe('"كعك ""ملبن"""');
@@ -327,5 +328,32 @@ describe("Cart Sanitization, Half-Kilo Parity, Hijri Boundaries & WhatsApp", () 
 
     expect(isCashierOrder({ createdBy: "guest", customerName: "محمد", pickupTime: "10:00 م", orderNumber: "45919" })).toBe(false);
     expect(isCashierOrder({ createdBy: null, customerName: "منى", pickupTime: "08:00 م", orderNumber: "83921" })).toBe(false);
+  });
+
+  it("matches backend CSV formula sanitization parity including %, |, ', and control bytes", () => {
+    expect(sanitizeCsvCell("=CMD()")).toBe("\"'=CMD()\"");
+    expect(sanitizeCsvCell("%PATH%")).toBe("\"'%PATH%\"");
+    expect(sanitizeCsvCell("|calc")).toBe("\"'|calc\"");
+    expect(sanitizeCsvCell("'1+1")).toBe("\"''1+1\"");
+    expect(sanitizeCsvCell("line1\r\nline2\tval\0")).toBe("\"line1 line2 val\"");
+  });
+
+  it("formats 24h pickup times without corrupting pre-formatted 12h Arabic strings", () => {
+    expect(formatReceiptPickupTime("16:30")).toBe("04:30 م");
+    expect(formatReceiptPickupTime("09:05")).toBe("09:05 ص");
+    expect(formatReceiptPickupTime("04:00 م")).toBe("04:00 م");
+    expect(formatReceiptPickupTime("استلام فوري (كاشير)")).toBe("استلام فوري (كاشير)");
+  });
+
+  it("compiles broadcast messages in a single pass immune to $ replacement patterns and nested tags", () => {
+    const compiled = compileBroadcastMessage(
+      "مرحباً {الاسم} رابطنا {الرابط} ورقمك {الهاتف}",
+      { customerName: "أحمد $$ $& {الرابط} {الهاتف}", phoneNumber: "010$$1234567" },
+      "https://fetoh.example",
+      "ar",
+    );
+    expect(compiled).toBe(
+      "مرحباً أحمد $$ $& {الرابط} {الهاتف} رابطنا https://fetoh.example ورقمك 010$$1234567",
+    );
   });
 });

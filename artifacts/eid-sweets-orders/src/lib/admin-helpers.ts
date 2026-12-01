@@ -1,7 +1,27 @@
 export function sanitizeCsvCell(value: unknown): string {
-  const str = String(value ?? '');
-  const formulaSafe = /^\s*[=+\-@\t\r]/.test(str) ? `'${str}` : str;
-  return `"${formulaSafe.replace(/"/g, '""')}"`;
+  if (value === null || value === undefined) return '""';
+  let str = String(value)
+    .replace(/\0/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim();
+  if (/^[=+\-@%|'\t]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+export function formatReceiptPickupTime(pickupTime?: string | null): string {
+  const raw = String(pickupTime ?? '').trim();
+  const match24 = /^(\d{1,2}):(\d{2})$/.exec(raw);
+  if (!match24) return raw;
+  const h = Number(match24[1]);
+  const m = Number(match24[2]);
+  if (!Number.isInteger(h) || h < 0 || h > 23 || !Number.isInteger(m) || m < 0 || m > 59) {
+    return raw;
+  }
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${h >= 12 ? 'م' : 'ص'}`;
 }
 
 export interface KitchenOrderItemLike {

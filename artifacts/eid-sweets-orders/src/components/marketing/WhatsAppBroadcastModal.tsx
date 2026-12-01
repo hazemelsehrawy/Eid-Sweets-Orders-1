@@ -127,7 +127,40 @@ const TEMPLATES = [
   },
 ];
 
-const LOCAL_STORAGE_KEY = 'eid_sweets_whatsapp_broadcast_sent';
+const SENT_STORAGE_KEY = 'eid_sweets_whatsapp_broadcast_sent';
+
+export function compileBroadcastMessage(
+  template: string,
+  customer?: Pick<CustomerSummary, 'customerName' | 'phoneNumber'> | null,
+  storeUrl = typeof window !== 'undefined' ? window.location.origin : '',
+  language: 'ar' | 'en' = 'ar',
+): string {
+  const rawName = customer?.customerName?.trim() || '';
+  const name =
+    rawName && rawName !== 'عميل مباشر'
+      ? rawName
+      : language === 'ar'
+      ? customer
+        ? 'عميلنا العزيز'
+        : 'أحمد محمود'
+      : customer
+      ? 'Valued Customer'
+      : 'Ahmed Mahmoud';
+  const phone = customer?.phoneNumber || '01012345678';
+
+  const lookup: Record<string, string> = {
+    '{الاسم}': name,
+    '{name}': name,
+    '{الرابط}': storeUrl,
+    '{url}': storeUrl,
+    '{الهاتف}': phone,
+    '{phone}': phone,
+  };
+
+  return template.replace(/\{(الاسم|name|الرابط|url|الهاتف|phone)\}/gi, (match) => {
+    return lookup[match.toLowerCase()] ?? match;
+  });
+}
 
 export function WhatsAppBroadcastModal({
   isOpen,
@@ -146,7 +179,9 @@ export function WhatsAppBroadcastModal({
   const [deselectedPhones, setDeselectedPhones] = useState<Set<string>>(() => new Set());
   const [sentPhones, setSentPhones] = useState<Set<string>>(() => {
     try {
-      const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+      // Remove any legacy localStorage PII copy
+      localStorage.removeItem(SENT_STORAGE_KEY);
+      const saved = sessionStorage.getItem(SENT_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
@@ -168,10 +203,10 @@ export function WhatsAppBroadcastModal({
     };
   }, []);
 
-  // Sync sent phones to localStorage
+  // Sync sent customer selection keys to sessionStorage (scoped to current browser session)
   useEffect(() => {
     try {
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(Array.from(sentPhones)));
+      sessionStorage.setItem(SENT_STORAGE_KEY, JSON.stringify(Array.from(sentPhones)));
     } catch {}
   }, [sentPhones]);
 
@@ -240,14 +275,14 @@ export function WhatsAppBroadcastModal({
   const totalCustomersCount = segmentCustomers.length;
   const selectedCount = selectedCustomers.length;
   const sentCount = useMemo(() => {
-    return selectedCustomers.filter((c) => sentPhones.has(c.normalizedPhone) || sentPhones.has(c.phoneNumber)).length;
+    return selectedCustomers.filter((c) => sentPhones.has(getCustomerSelectionKey(c))).length;
   }, [selectedCustomers, sentPhones]);
 
   const percentage = selectedCount > 0 ? Math.round((sentCount / selectedCount) * 100) : 0;
 
   // Next pending customer (scoped to selected customers)
   const nextPendingCustomer = useMemo(() => {
-    return selectedCustomers.find((c) => !sentPhones.has(c.normalizedPhone) && !sentPhones.has(c.phoneNumber));
+    return selectedCustomers.find((c) => !sentPhones.has(getCustomerSelectionKey(c)));
   }, [selectedCustomers, sentPhones]);
 
   const handleToggleCustomer = (selectionKey: string) => {
@@ -265,45 +300,24 @@ export function WhatsAppBroadcastModal({
 
   // Helper to compile text for a specific customer
   const compileMessage = (template: string, customer?: CustomerSummary | null) => {
-    const storeUrl = typeof window !== 'undefined' ? window.location.origin : '';
-    const rawName = customer?.customerName?.trim() || '';
-    const name =
-      rawName && rawName !== 'عميل مباشر'
-        ? rawName
-        : language === 'ar'
-        ? customer
-          ? 'عميلنا العزيز'
-          : 'أحمد محمود'
-        : customer
-        ? 'Valued Customer'
-        : 'Ahmed Mahmoud';
-    const phone = customer?.phoneNumber || '01012345678';
-
-    return template
-      .replace(/{الاسم}/g, name)
-      .replace(/{name}/gi, name)
-      .replace(/{الرابط}/g, storeUrl)
-      .replace(/{url}/gi, storeUrl)
-      .replace(/{الهاتف}/g, phone)
-      .replace(/{phone}/gi, phone);
+    const baseUrl = typeof window !== 'undefined' ? `${window.location.origin}${(import.meta.env.BASE_URL || '/').replace(/\/$/, '')}` : '';
+    return compileBroadcastMessage(template, customer, baseUrl, language);
   };
 
   const handleSendToCustomer = (customer: CustomerSummary) => {
     const rawNormalized = customer.normalizedPhone || normalizeWhatsAppNumber(customer.phoneNumber);
     const digits = rawNormalized.replace(/\D/g, '');
-    if (!digits) return;
+    if (digits.length < 10 || digits.length > 15) return;
 
     const text = compileMessage(message, customer);
     const url = `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
 
     window.open(url, '_blank', 'noopener,noreferrer');
 
-    // Mark as sent using non-empty identifiers only
+    const selectionKey = getCustomerSelectionKey(customer);
     setSentPhones((prev) => {
       const next = new Set(prev);
-      if (customer.normalizedPhone) next.add(customer.normalizedPhone);
-      if (customer.phoneNumber) next.add(customer.phoneNumber);
-      next.add(digits);
+      next.add(selectionKey);
       return next;
     });
   };
@@ -334,7 +348,8 @@ export function WhatsAppBroadcastModal({
     if (window.confirm(confirmMsg)) {
       setSentPhones(new Set());
       try {
-        localStorage.removeItem(LOCAL_STORAGE_KEY);
+        sessionStorage.removeItem(SENT_STORAGE_KEY);
+        localStorage.removeItem(SENT_STORAGE_KEY);
       } catch {}
     }
   };
@@ -716,7 +731,7 @@ export function WhatsAppBroadcastModal({
               ) : (
                 filteredCustomers.map((c) => {
                   const selectionKey = getCustomerSelectionKey(c);
-                  const isSent = sentPhones.has(c.normalizedPhone) || sentPhones.has(c.phoneNumber);
+                  const isSent = sentPhones.has(selectionKey);
                   const isSelected = isCustomerSelected(c);
                   const segmentType = classifyCustomerSegment(c);
                   return (
