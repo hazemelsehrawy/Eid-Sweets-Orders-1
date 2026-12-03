@@ -33,10 +33,12 @@ const paymentStatusLabels: Record<string, string> = {
 
 interface PrintableReceiptProps {
   order: Order;
+  printedByUsername?: string | null;
 }
 
-export function PrintableReceipt({ order }: PrintableReceiptProps) {
+export function PrintableReceipt({ order, printedByUsername }: PrintableReceiptProps) {
   const [mounted, setMounted] = useState(false);
+  const cleanStaffUsername = (printedByUsername || '').trim().replace(/^@+/, '');
 
   // POS-07: Robust ISO/Date formatting in Cairo timezone
   const formattedDate = (() => {
@@ -126,6 +128,12 @@ export function PrintableReceipt({ order }: PrintableReceiptProps) {
         </div>
       </div>
       <div className="receipt-customer">
+        {cleanStaffUsername && (
+          <div className="receipt-customer-row" data-testid="receipt-staff-username">
+            <span>الكاشير / الموظف:</span>
+            <strong dir="ltr">@{cleanStaffUsername}</strong>
+          </div>
+        )}
         <div className="receipt-customer-row">
           <span>طريقة الاستلام:</span>
           <strong>{isDelivery ? '🚚 توصيل للمنزل' : '🏪 استلام من المحل'}</strong>

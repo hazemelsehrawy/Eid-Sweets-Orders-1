@@ -870,6 +870,7 @@ function HijriSettingsDialog({ isOpen, onClose }: { isOpen: boolean; onClose: ()
 
 function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
   const { language, t } = useLanguage();
+  const access = useStaffAccess();
   const queryClient = useQueryClient();
   const categoriesQuery = useListCategories({
     query: {
@@ -1696,7 +1697,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
       </div>
 
       {/* Hidden Portal for Print */}
-      {printingOrder && <PrintableReceipt order={printingOrder} />}
+      {printingOrder && <PrintableReceipt order={printingOrder} printedByUsername={access.username || access.name} />}
     </div>
   );
 }
@@ -5118,7 +5119,7 @@ function AdminOverview() {
           onStatus={handleStatusChange}
         />
       )}
-      {printingOrder && <PrintableReceipt order={printingOrder} />}
+      {printingOrder && <PrintableReceipt order={printingOrder} printedByUsername={access.username || access.name} />}
       <OverridePasswordPromptModal
         isOpen={Boolean(pendingStatusOverride)}
         language={language}
@@ -6419,7 +6420,7 @@ function OrdersPage() {
         startEditingDeposit={startWithDepositEdit}
       />
     )}
-    {quickPrintOrder && <PrintableReceipt order={quickPrintOrder} />}
+    {quickPrintOrder && <PrintableReceipt order={quickPrintOrder} printedByUsername={access.username || access.name} />}
     <OverridePasswordPromptModal
       isOpen={Boolean(pendingOverride)}
       language={language}
@@ -7234,7 +7235,7 @@ function OrderDetail({
               <Printer size={15} /> <span>{language === 'ar' ? 'طباعة إيصال العميل (72mm)' : 'Print Receipt (72mm)'}</span>
             </button>
           </div>
-          <PrintableReceipt order={order} />
+          <PrintableReceipt order={order} printedByUsername={access.username || access.name} />
           <OverridePasswordPromptModal
             isOpen={Boolean(pendingPaymentOverride)}
             language={language}
