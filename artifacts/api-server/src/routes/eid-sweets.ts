@@ -1,4 +1,4 @@
-import { Router, type IRouter, type Request, type Response } from "express";
+import { Router, type IRouter, type Request, type Response, type RequestHandler } from "express";
 import crypto from "crypto";
 import { z } from "zod";
 import {
@@ -163,6 +163,58 @@ class OverrideRateLimitError extends Error {
   constructor(message: string) {
     super(message);
   }
+}
+
+function requireApprovedStaff(): RequestHandler {
+  return async (req, res, next) => {
+    try {
+      const user = await getAuthenticatedUser(req);
+      if (!user) {
+        res.status(401).json({ error: "تسجيل الدخول مطلوب" });
+        return;
+      }
+      if (!hasStaffAccess(user)) {
+        res.status(403).json({ error: "هذا الحساب غير مفعّل للوصول إلى لوحة الموظفين" });
+        return;
+      }
+      (req as any).staffUser = user;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+function requireActiveShiftForStaff(): RequestHandler {
+  return async (req, res, next) => {
+    try {
+      const user = (req as any).staffUser ?? (await getAuthenticatedUser(req));
+      if (!user) {
+        res.status(401).json({ error: "تسجيل الدخول مطلوب" });
+        return;
+      }
+      if (isOwner(user)) {
+        next();
+        return;
+      }
+      const activeShift = await getActiveShiftRecord(String(user.id));
+      if (!activeShift) {
+        res.status(403).json({
+          code: "SHIFT_REQUIRED",
+          error: "يجب فتح وردية نشطة أولاً قبل تنفيذ أي إجراء.",
+        });
+        return;
+      }
+      (req as any).staffActiveShift = activeShift;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+function requireOperationalPermission(permission: StaffPermission | StaffPermission[]): RequestHandler[] {
+  return [requirePermission(permission), requireActiveShiftForStaff()];
 }
 
 function resolveOrderPaymentFields(params: {
@@ -1352,7 +1404,12 @@ router.get("/categories", async (req, res, next) => {
         (req as any).auth?.userId,
     );
     const authUser = hasStaffCreds ? await getAuthenticatedUser(req) : null;
-    const isStaffViewer = Boolean(authUser && hasStaffAccess(authUser));
+    const isAuthenticatedStaffViewer = Boolean(authUser && hasStaffAccess(authUser));
+    const hasShiftForViewer =
+      isAuthenticatedStaffViewer && authUser
+        ? isOwner(authUser) || Boolean(await getActiveShiftRecord(String(authUser.id)))
+        : false;
+    const isStaffViewer = isAuthenticatedStaffViewer && hasShiftForViewer;
 
     await ensureSeedCategories();
 
@@ -1404,8 +1461,8 @@ router.get("/categories", async (req, res, next) => {
   }
 });
 
-// SEC-10: Restrict category mutations to inventory permission
-router.post("/categories", requirePermission("inventory"), async (req, res, next) => {
+// SEC-10: Restrict category mutations to inventory permission + active shift
+router.post("/categories", ...requireOperationalPermission("inventory"), async (req, res, next) => {
   try {
     const parsedCat = HardenedCreateCategoryBody.safeParse(req.body);
     if (!parsedCat.success) {
@@ -1465,7 +1522,7 @@ router.post("/categories", requirePermission("inventory"), async (req, res, next
   }
 });
 
-router.patch("/categories/:categoryId", requirePermission("inventory"), async (req, res, next) => {
+router.patch("/categories/:categoryId", ...requireOperationalPermission("inventory"), async (req, res, next) => {
   try {
     const categoryId = parseInt(String(req.params.categoryId), 10);
     if (!Number.isInteger(categoryId) || categoryId <= 0) {
@@ -1550,7 +1607,7 @@ router.patch("/categories/:categoryId", requirePermission("inventory"), async (r
   }
 });
 
-router.delete("/categories/:categoryId", requirePermission("inventory"), async (req, res, next) => {
+router.delete("/categories/:categoryId", ...requireOperationalPermission("inventory"), async (req, res, next) => {
   try {
     const categoryId = parseInt(String(req.params.categoryId), 10);
     if (!Number.isInteger(categoryId) || categoryId <= 0) {
@@ -1749,7 +1806,7 @@ function redactOrderPiiForInventory<
   };
 }
 
-router.get("/orders", requirePermission(["orders", "inventory"]), async (req, res, next) => {
+router.get("/orders", ...requireOperationalPermission(["orders", "inventory"]), async (req, res, next) => {
   try {
     let parsedLimit: number | undefined;
     if (req.query.limit !== undefined) {
@@ -1940,7 +1997,7 @@ function aggregateCustomerOrders(
 }
 
 // GET /customers - unique customer directory for WhatsApp broadcasts (including direct POS & online customers)
-router.get("/customers", requirePermission("orders"), async (req, res, next) => {
+router.get("/customers", ...requireOperationalPermission("orders"), async (req, res, next) => {
   try {
     res.setHeader("Cache-Control", "no-store");
     const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 500;
@@ -1995,6 +2052,17 @@ router.post("/orders", async (req, res, next) => {
     );
     const authUser = hasAuthCreds ? await getAuthenticatedUser(req) : null;
     const isAuthenticatedStaff = Boolean(authUser && hasPermissionForUser(authUser, "orders"));
+
+    if (isAuthenticatedStaff && authUser && !isOwner(authUser)) {
+      const staffActiveShift = await getActiveShiftRecord(String(authUser.id));
+      if (!staffActiveShift) {
+        res.status(403).json({
+          code: "SHIFT_REQUIRED",
+          error: "يجب فتح وردية نشطة أولاً قبل تسجيل أي طلب.",
+        });
+        return;
+      }
+    }
 
     // For public guest orders, enforce distributed 5/min limit + bot protection BEFORE parsing or DB access
     if (!isAuthenticatedStaff) {
@@ -2585,7 +2653,7 @@ router.get("/orders/track", sensitiveRateLimitMiddleware("track"), async (req, r
 });
 
 // INJ-02 & PERF: Hardened CSV Export using SQL Cairo day boundaries without joining order_items
-router.get("/orders/export", requirePermission("orders"), async (req, res, next) => {
+router.get("/orders/export", ...requireOperationalPermission("orders"), async (req, res, next) => {
   try {
     const { range } = ExportOrdersQueryParams.parse(req.query);
     const todayCairo = getLocalTodayString();
@@ -2676,7 +2744,7 @@ router.get("/orders/export", requirePermission("orders"), async (req, res, next)
 });
 
 // INV-02, INV-03, POS-03: Atomic Bulk Status Update
-router.post("/orders/bulk-status", requirePermission("orders"), async (req, res, next) => {
+router.post("/orders/bulk-status", ...requireOperationalPermission("orders"), async (req, res, next) => {
   try {
     const { orderIds, status } = BulkUpdateOrderStatusBody.parse(req.body);
     const { overridePassword, overrideReason } = extractOverrideInputs(req);
@@ -3020,7 +3088,7 @@ router.post("/orders/bulk-status", requirePermission("orders"), async (req, res,
 });
 
 // Single Order GET & PATCH
-router.get("/orders/:orderId", requirePermission("orders"), async (req, res, next) => {
+router.get("/orders/:orderId", ...requireOperationalPermission("orders"), async (req, res, next) => {
   try {
     const orderId = parseInt(String(req.params.orderId), 10);
     if (!Number.isInteger(orderId) || orderId <= 0) {
@@ -3043,7 +3111,7 @@ router.get("/orders/:orderId", requirePermission("orders"), async (req, res, nex
 });
 
 // PATCH /orders/:orderId with INV-02, INV-03 & Collected Order Override Password enforcement
-router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, next) => {
+router.patch("/orders/:orderId", ...requireOperationalPermission("orders"), async (req, res, next) => {
   try {
     const orderId = parseInt(String(req.params.orderId), 10);
     if (!Number.isInteger(orderId) || orderId <= 0) {
@@ -3559,7 +3627,7 @@ router.patch("/orders/:orderId", requirePermission("orders"), async (req, res, n
 /* DASHBOARD ENDPOINTS (PERF-01 Pushed to PostgreSQL)                         */
 /* ========================================================================== */
 
-router.get("/dashboard/summary", requirePermission("analytics"), async (_req, res) => {
+router.get("/dashboard/summary", ...requireOperationalPermission("analytics"), async (_req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store");
     const summary = await getAggregatedDashboardSummary();
@@ -3577,7 +3645,7 @@ function shiftIsoDate(isoDate: string, deltaDays: number): string {
   return shifted.toISOString().slice(0, 10);
 }
 
-router.get("/dashboard/analytics", requirePermission("analytics"), async (req, res, next) => {
+router.get("/dashboard/analytics", ...requireOperationalPermission("analytics"), async (req, res, next) => {
   try {
     res.setHeader("Cache-Control", "no-store");
 
@@ -3765,7 +3833,7 @@ router.get("/dashboard/analytics", requirePermission("analytics"), async (req, r
 /* STAFF SHIFTS & PER-EMPLOYEE DELIVERED REVENUE ENDPOINTS                    */
 /* ========================================================================== */
 
-router.get("/shifts/me", requirePermission("orders"), async (req, res, next) => {
+router.get("/shifts/me", requireApprovedStaff(), async (req, res, next) => {
   try {
     res.setHeader("Cache-Control", "no-store");
     const user = (req as any).staffUser ?? (await getAuthenticatedUser(req));
@@ -3780,7 +3848,7 @@ router.get("/shifts/me", requirePermission("orders"), async (req, res, next) => 
   }
 });
 
-router.post("/shifts/start", requirePermission("orders"), async (req, res, next) => {
+router.post("/shifts/start", requireApprovedStaff(), async (req, res, next) => {
   try {
     const user = (req as any).staffUser ?? (await getAuthenticatedUser(req));
     if (!user) {
@@ -3798,7 +3866,7 @@ router.post("/shifts/start", requirePermission("orders"), async (req, res, next)
   }
 });
 
-router.post("/shifts/end", requirePermission("orders"), async (req, res, next) => {
+router.post("/shifts/end", requireApprovedStaff(), async (req, res, next) => {
   try {
     const user = (req as any).staffUser ?? (await getAuthenticatedUser(req));
     if (!user) {

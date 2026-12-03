@@ -399,10 +399,29 @@ describe("API HTTP Integration Tests (Supertest)", () => {
       day: "2-digit",
     }).format(new Date());
 
-    // 1. Staff delivers an off-shift POS order (soft reminder allows working before Start Shift)
-    const offShiftPosRes = await request(app)
+    // 1. Non-owner staff CANNOT place/deliver a POS order before starting a shift (403 SHIFT_REQUIRED)
+    const offShiftStaffBlocked = await request(app)
       .post("/orders")
       .set("Authorization", `Bearer ${staffToken}`)
+      .send({
+        customerName: "عميل مباشر",
+        phoneNumber: "01055550001",
+        pickupDate: todayCairo,
+        pickupTime: "استلام فوري (كاشير)",
+        paymentMethod: "cash",
+        paymentStatus: "paid",
+        depositAmount: 100,
+        createdBy: "admin",
+        status: "delivered",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(offShiftStaffBlocked.status).toBe(403);
+    expect(offShiftStaffBlocked.body.code).toBe("SHIFT_REQUIRED");
+
+    // Owner (exempt from mandatory shift lock) delivers an off-shift POS order
+    const offShiftPosRes = await request(app)
+      .post("/orders")
+      .set("Authorization", `Bearer ${ownerToken}`)
       .send({
         customerName: "عميل مباشر",
         phoneNumber: "01055550001",
@@ -540,14 +559,23 @@ describe("API HTTP Integration Tests (Supertest)", () => {
     expect(profileRes.body.days).toHaveLength(1);
     const todayDay = profileRes.body.days[0];
     expect(todayDay.date).toBe(todayCairo);
-    // Combines 2 in-shift deliveries + 1 off-shift delivery = 3 total orders
-    expect(todayDay.deliveredOrdersCount).toBe(3);
-    expect(todayDay.offShiftOrdersCount).toBe(1);
-    expect(todayDay.offShiftRevenue).toBe(offShiftPrice);
-    expect(todayDay.deliveredRevenue).toBe(Number((expectedStaffShiftRev + offShiftPrice).toFixed(2)));
-    expect(todayDay.paymentBreakdown.cash).toBe(offShiftPrice);
+    // Staff has 2 in-shift deliveries and 0 off-shift deliveries (off-shift work blocked)
+    expect(todayDay.deliveredOrdersCount).toBe(2);
+    expect(todayDay.offShiftOrdersCount).toBe(0);
+    expect(todayDay.offShiftRevenue).toBe(0);
+    expect(todayDay.deliveredRevenue).toBe(expectedStaffShiftRev);
+    expect(todayDay.paymentBreakdown.cash).toBe(0);
     expect(todayDay.paymentBreakdown.instapay).toBe(staffPosRes.body.totalPrice);
     expect(todayDay.paymentBreakdown.vodafone_cash).toBe(onlinePendingRes.body.totalPrice);
+
+    // Owner's off-shift delivery attribution is still recorded under Owner profile
+    const ownerProfileRes = await request(app)
+      .get("/staff/users/1/revenue-profile?timeframe=today")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(ownerProfileRes.status).toBe(200);
+    const ownerToday = ownerProfileRes.body.days[0];
+    expect(ownerToday.offShiftOrdersCount).toBeGreaterThanOrEqual(1);
+    expect(ownerToday.offShiftRevenue).toBeGreaterThanOrEqual(offShiftPrice);
 
     // Clean up owner active shift for cleanliness
     const ownerEndRes = await request(app)
@@ -655,17 +683,23 @@ describe("Staff User Workflow & Security Audit Regressions", () => {
     fallbackUsers.push(invUser);
     const invToken = createSessionToken(invUser.id);
 
-    // inventory-only staff can read GET /orders (for Stock Demand)
+    // inventory-only staff cannot access GET /orders without an active shift (403 SHIFT_REQUIRED)
+    const preShiftOrdersRes = await request(app)
+      .get("/orders")
+      .set("x-staff-session", invToken);
+    expect(preShiftOrdersRes.status).toBe(403);
+    expect(preShiftOrdersRes.body.code).toBe("SHIFT_REQUIRED");
+
+    // inventory-only staff CAN start a shift (201), then read GET /orders (for Stock Demand)
+    const shiftStartRes = await request(app)
+      .post("/shifts/start")
+      .set("x-staff-session", invToken);
+    expect(shiftStartRes.status).toBe(201);
+
     const ordersRes = await request(app)
       .get("/orders")
       .set("x-staff-session", invToken);
     expect(ordersRes.status).toBe(200);
-
-    // inventory-only staff cannot start shifts (403)
-    const shiftStartRes = await request(app)
-      .post("/shifts/start")
-      .set("x-staff-session", invToken);
-    expect(shiftStartRes.status).toBe(403);
 
     // inventory-only staff submitting createdBy: admin is downgraded to guest/pending
     const orderAttempt = await request(app)
@@ -899,6 +933,12 @@ describe("Collected Order Override Password Protection", () => {
       .send({});
     expect(endShiftRes.status).toBe(200);
     expect(endShiftRes.body.shift.deliveredOrdersCount).toBe(2);
+
+    // Start a fresh shift before testing collected-order override enforcement
+    const secondShiftRes = await request(app)
+      .post("/shifts/start")
+      .set("x-staff-session", staffToken);
+    expect(secondShiftRes.status).toBe(201);
 
     // 4. Fail-closed: staff cannot revert a delivered order while override PIN is unset
     const blockedUnconfigured = await request(app)

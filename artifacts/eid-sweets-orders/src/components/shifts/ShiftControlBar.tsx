@@ -1,9 +1,26 @@
-import { useEffect, useState } from 'react';
+import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, Clock3, Loader2, Play, Square, Wallet, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock3,
+  Loader2,
+  LogOut,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  Square,
+  Wallet,
+  X,
+} from 'lucide-react';
+import type { StaffAccess } from '@workspace/api-client-react';
 import { formatCurrency } from '@/lib/format';
 import type { CopyKey, Language } from '@/locales';
+
+const ShiftGateContext = createContext<{
+  onShiftClosedLocally?: (shift: StaffShiftSummary) => void;
+} | null>(null);
 
 export interface ShiftPaymentBreakdown {
   cash: number;
@@ -128,6 +145,8 @@ export function useMyActiveShift(enabled: boolean) {
   return useQuery<{ activeShift: StaffShiftSummary | null }>({
     queryKey: ['/api/shifts/me'],
     enabled,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
     refetchInterval: (query) => {
       const err = query.state.error as ShiftFetchError | null;
       if (err && (err.status === 401 || err.status === 403)) return false;
@@ -155,6 +174,7 @@ export function ShiftHeaderButton({
   t: (key: CopyKey) => string;
 }) {
   const queryClient = useQueryClient();
+  const shiftGate = useContext(ShiftGateContext);
   const shiftQuery = useMyActiveShift(true);
   const activeShift = shiftQuery.data?.activeShift ?? null;
   const [modalOpen, setModalOpen] = useState(false);
@@ -197,10 +217,15 @@ export function ShiftHeaderButton({
     onSuccess: (data) => {
       setModalOpen(false);
       setHandoverNotes('');
-      setClosedReceipt(data.shift);
+      queryClient.setQueryData(['/api/shifts/me'], { activeShift: null });
       queryClient.invalidateQueries({ queryKey: ['/api/shifts/me'] });
       queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
       queryClient.invalidateQueries({ queryKey: ['employee-revenue-profile'] });
+      if (shiftGate?.onShiftClosedLocally) {
+        shiftGate.onShiftClosedLocally(data.shift);
+      } else {
+        setClosedReceipt(data.shift);
+      }
     },
   });
 
@@ -526,5 +551,349 @@ export function ShiftReminderBanner({
         </button>
       </div>
     </div>
+  );
+}
+
+export function ActiveShiftGuard({
+  access,
+  language,
+  t,
+  onSignOut,
+  children,
+}: {
+  access: StaffAccess & { name?: string | null; username?: string | null };
+  language: Language;
+  t: (key: CopyKey) => string;
+  onSignOut: () => void;
+  children: ReactNode;
+}) {
+  const isOwner = access.role === 'owner';
+  const queryClient = useQueryClient();
+  const shiftQuery = useMyActiveShift(!isOwner);
+  const activeShift = shiftQuery.data?.activeShift ?? null;
+  const [justEndedShift, setJustEndedShift] = useState<StaffShiftSummary | null>(null);
+  const [forceEndedNotice, setForceEndedNotice] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const hadActiveShiftRef = useRef(false);
+  const closedLocallyRef = useRef(false);
+
+  useEffect(() => {
+    if (isOwner) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [isOwner]);
+
+  useEffect(() => {
+    if (isOwner) return;
+    if (activeShift) {
+      hadActiveShiftRef.current = true;
+      closedLocallyRef.current = false;
+      setForceEndedNotice(false);
+      setJustEndedShift(null);
+      return;
+    }
+    if (
+      !shiftQuery.isLoading &&
+      !shiftQuery.isError &&
+      hadActiveShiftRef.current &&
+      !closedLocallyRef.current &&
+      !justEndedShift
+    ) {
+      setForceEndedNotice(true);
+    }
+  }, [isOwner, activeShift, shiftQuery.isLoading, shiftQuery.isError, justEndedShift]);
+
+  const startMutation = useMutation({
+    mutationFn: startShiftRequest,
+    onSuccess: (data) => {
+      closedLocallyRef.current = false;
+      hadActiveShiftRef.current = true;
+      setForceEndedNotice(false);
+      setJustEndedShift(null);
+      queryClient.setQueryData(['/api/shifts/me'], { activeShift: data.shift });
+      queryClient.invalidateQueries({ queryKey: ['/api/shifts/me'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/shifts/overview'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/orders'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/categories'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/dashboard/summary'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/dashboard/analytics'] });
+    },
+  });
+
+  if (isOwner) {
+    return <>{children}</>;
+  }
+
+  if (shiftQuery.isLoading && !activeShift && !justEndedShift) {
+    return (
+      <div
+        dir={language === 'ar' ? 'rtl' : 'ltr'}
+        className="min-h-[100dvh] bg-background surface-grid flex items-center justify-center p-6"
+      >
+        <div className="flex flex-col items-center gap-3 text-center">
+          <Loader2 size={32} className="animate-spin text-primary" />
+          <p className="text-sm font-bold text-muted-foreground">
+            {language === 'ar' ? 'جاري التحقق من حالة الوردية...' : 'Verifying active shift...'}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (shiftQuery.isError && !activeShift && !justEndedShift) {
+    return (
+      <div
+        dir={language === 'ar' ? 'rtl' : 'ltr'}
+        className="min-h-[100dvh] bg-background surface-grid flex items-center justify-center p-4"
+      >
+        <div
+          data-testid="card-shift-gate-error"
+          className="w-full max-w-md rounded-3xl border border-border bg-card p-6 text-center shadow-xl space-y-4"
+        >
+          <div className="mx-auto grid size-12 place-items-center rounded-2xl bg-destructive/15 text-destructive">
+            <AlertTriangle size={24} />
+          </div>
+          <h2 className="font-display text-xl font-bold">
+            {language === 'ar' ? 'تعذر التحقق من الوردية' : 'Could Not Verify Shift Status'}
+          </h2>
+          <p className="text-xs text-muted-foreground">
+            {(shiftQuery.error as Error)?.message ||
+              (language === 'ar'
+                ? 'يرجى المحاولة مرة أخرى لبدء الوردية ومتابعة العمل.'
+                : 'Please retry verifying your shift before continuing.')}
+          </p>
+          <div className="flex items-center gap-2.5 pt-2">
+            <button
+              type="button"
+              data-testid="button-shift-gate-retry"
+              onClick={() => shiftQuery.refetch()}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-primary py-2.5 text-xs font-bold text-primary-foreground hover:bg-primary/90"
+            >
+              <RefreshCw size={14} />
+              <span>{language === 'ar' ? 'إعادة المحاولة' : 'Retry'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-border px-4 py-2.5 text-xs font-bold text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <LogOut size={14} />
+              <span>{t('signOut')}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (justEndedShift && !activeShift) {
+    return (
+      <div
+        dir={language === 'ar' ? 'rtl' : 'ltr'}
+        className="min-h-[100dvh] bg-background surface-grid flex items-center justify-center p-4"
+      >
+        <div
+          data-testid="card-shift-handover-summary"
+          className="w-full max-w-md rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-150"
+        >
+          <div className="text-center space-y-2">
+            <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 size={28} />
+            </div>
+            <h1 className="font-display text-2xl font-bold text-foreground">
+              {language === 'ar' ? 'تم إنهاء الوردية وحفظ الإيراد' : 'Shift Closed & Saved'}
+            </h1>
+            <p className="text-xs text-muted-foreground">
+              {language === 'ar'
+                ? 'تم تسليم ملخص ورديتك إلى لوحة مالك المحل بنجاح.'
+                : 'Your shift handover summary has been saved to the shop owner dashboard.'}
+            </p>
+            <p className="text-[11px] font-semibold text-muted-foreground tabular-nums">
+              {formatShiftClockTime(justEndedShift.startedAt, language)} —{' '}
+              {formatShiftClockTime(justEndedShift.endedAt, language)}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="rounded-2xl border border-border bg-muted/40 p-3.5 text-center">
+              <p className="text-[11px] font-bold text-muted-foreground">
+                {t('totalDeliveredRevenue')}
+              </p>
+              <p className="mt-1 font-display text-xl font-bold text-primary tabular-nums">
+                {formatCurrency(justEndedShift.deliveredRevenue, language)}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-border bg-muted/40 p-3.5 text-center">
+              <p className="text-[11px] font-bold text-muted-foreground">
+                {t('deliveredOrdersCount')}
+              </p>
+              <p className="mt-1 font-display text-xl font-bold tabular-nums">
+                {justEndedShift.deliveredOrdersCount}
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-border bg-muted/20 p-3.5 space-y-2 text-xs">
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">{language === 'ar' ? 'كاش / نقداً' : 'Cash'}</span>
+              <strong className="tabular-nums">{formatCurrency(justEndedShift.paymentBreakdown.cash, language)}</strong>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">InstaPay</span>
+              <strong className="tabular-nums">{formatCurrency(justEndedShift.paymentBreakdown.instapay, language)}</strong>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">{language === 'ar' ? 'فودافون كاش' : 'Vodafone Cash'}</span>
+              <strong className="tabular-nums">{formatCurrency(justEndedShift.paymentBreakdown.vodafone_cash, language)}</strong>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">{language === 'ar' ? 'فيزا / بطاقة' : 'Card'}</span>
+              <strong className="tabular-nums">{formatCurrency(justEndedShift.paymentBreakdown.card, language)}</strong>
+            </div>
+          </div>
+
+          {justEndedShift.notes && (
+            <div className="rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+              <strong className="text-foreground">{t('shiftHandoverNotes')}:</strong> {justEndedShift.notes}
+            </div>
+          )}
+
+          {startMutation.isError && (
+            <p className="text-xs font-semibold text-destructive text-center">
+              {(startMutation.error as Error).message}
+            </p>
+          )}
+
+          <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+            <button
+              type="button"
+              data-testid="button-start-new-shift-after-close"
+              disabled={startMutation.isPending}
+              onClick={() => startMutation.mutate()}
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-primary py-3 text-xs font-bold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:opacity-50"
+            >
+              {startMutation.isPending ? <Loader2 size={15} className="animate-spin" /> : <Play size={14} className="fill-current" />}
+              <span>{language === 'ar' ? 'بدء وردية جديدة' : 'Start New Shift'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="button-sign-out-after-close"
+              onClick={onSignOut}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-border px-4 py-3 text-xs font-bold text-destructive hover:bg-destructive/10"
+            >
+              <LogOut size={14} />
+              <span>{t('signOut')}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!activeShift) {
+    const cairoTime = new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG-u-nu-latn' : 'en-US', {
+      timeZone: 'Africa/Cairo',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(nowMs));
+    const cairoDate = new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG-u-nu-latn' : 'en-US', {
+      timeZone: 'Africa/Cairo',
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+    }).format(new Date(nowMs));
+
+    return (
+      <div
+        dir={language === 'ar' ? 'rtl' : 'ltr'}
+        data-testid="screen-shift-required-lock"
+        className="min-h-[100dvh] bg-background surface-grid flex items-center justify-center p-4"
+      >
+        <div className="w-full max-w-md rounded-3xl border border-border bg-card p-7 shadow-2xl space-y-6 animate-in fade-in zoom-in-95 duration-150">
+          <div className="text-center space-y-2.5">
+            <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-amber-500/15 text-amber-700 dark:text-amber-400">
+              <Clock3 size={28} />
+            </div>
+            <p className="text-xs font-bold uppercase tracking-wider text-[hsl(9_54%_63%)]">
+              {access.name || access.username || (language === 'ar' ? 'موظف المحل' : 'Store Staff')}
+            </p>
+            <h1 className="font-display text-2xl sm:text-3xl font-bold text-foreground">
+              {language === 'ar' ? 'يجب بدء الوردية أولاً' : 'Start Your Shift First'}
+            </h1>
+            <p className="text-xs leading-6 text-muted-foreground">
+              {language === 'ar'
+                ? 'لا يمكنك عرض الطلبات أو استخدام الكاشير أو تعديل الأصناف إلا بعد تفعيل ورديتك النشطة.'
+                : 'You must start an active shift before accessing orders, POS counter, kitchen batches, or inventory.'}
+            </p>
+          </div>
+
+          {forceEndedNotice && (
+            <div
+              data-testid="banner-shift-force-ended"
+              className="rounded-2xl border border-amber-500/40 bg-amber-500/12 px-4 py-3 text-xs font-semibold text-amber-950 dark:text-amber-200 flex items-start gap-2.5"
+            >
+              <ShieldAlert size={16} className="shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+              <span>
+                {language === 'ar'
+                  ? 'تم إنهاء ورديتك من قبل الإدارة — يرجى بدء وردية جديدة للمتابعة.'
+                  : 'Your shift was ended by management — please start a new shift to continue.'}
+              </span>
+            </div>
+          )}
+
+          <div className="rounded-2xl border border-border bg-muted/40 p-4 flex items-center justify-between text-xs">
+            <span className="font-semibold text-muted-foreground">{cairoDate}</span>
+            <strong className="font-mono-ui text-base text-foreground tabular-nums">{cairoTime}</strong>
+          </div>
+
+          {startMutation.isError && (
+            <p className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-semibold text-destructive text-center">
+              {(startMutation.error as Error).message}
+            </p>
+          )}
+
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              data-testid="button-lock-start-shift"
+              disabled={startMutation.isPending}
+              onClick={() => startMutation.mutate()}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-primary py-3.5 text-sm font-bold text-primary-foreground shadow-md hover:bg-primary/90 active:scale-[0.99] transition-all disabled:opacity-50"
+            >
+              {startMutation.isPending ? (
+                <Loader2 size={18} className="animate-spin" />
+              ) : (
+                <Play size={16} className="fill-current" />
+              )}
+              <span>{language === 'ar' ? 'بدء الوردية الآن' : 'Start Shift Now'}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="button-lock-sign-out"
+              onClick={onSignOut}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-2xl border border-border py-2.5 text-xs font-bold text-muted-foreground hover:bg-muted hover:text-destructive transition-colors"
+            >
+              <LogOut size={14} />
+              <span>{t('signOut')}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <ShiftGateContext.Provider
+      value={{
+        onShiftClosedLocally: (closedShift) => {
+          closedLocallyRef.current = true;
+          setForceEndedNotice(false);
+          setJustEndedShift(closedShift);
+        },
+      }}
+    >
+      {children}
+    </ShiftGateContext.Provider>
   );
 }

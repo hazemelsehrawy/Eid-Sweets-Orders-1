@@ -532,6 +532,7 @@ describe("Security Hardening & Anti-Bot Suite", () => {
       tokenVersion: 1,
     });
     const staffToken = createSessionToken(staffId, undefined, 1);
+    expect((await request(app).post("/shifts/start").set("x-staff-session", staffToken)).status).toBe(201);
 
     await request(app)
       .put("/staff/override-password")
@@ -746,7 +747,11 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     expect((await request(app).get("/shifts/me")).status).toBe(401);
     expect((await request(app).post("/orders/bulk-status").send({ orderIds: [1], status: "accepted" })).status).toBe(401);
 
-    // RBAC 403 matrix
+    // RBAC 403 matrix (check permission checks as well as active shift gating)
+    expect((await request(app).post("/shifts/start").set("x-staff-session", invToken)).status).toBe(201);
+    expect((await request(app).post("/shifts/start").set("x-staff-session", anaToken)).status).toBe(201);
+    expect((await request(app).post("/shifts/start").set("x-staff-session", ordToken)).status).toBe(201);
+
     expect((await request(app).get("/customers").set("x-staff-session", anaToken)).status).toBe(403);
     expect((await request(app).get("/orders").set("x-staff-session", anaToken)).status).toBe(403);
     expect((await request(app).post("/categories").set("x-staff-session", ordToken).send({
@@ -964,6 +969,7 @@ describe("Security Hardening & Anti-Bot Suite", () => {
       tokenVersion: 1,
     });
     const staffToken = createSessionToken(staffId, undefined, 1);
+    expect((await request(app).post("/shifts/start").set("x-staff-session", staffToken)).status).toBe(201);
 
     // Non-owner staff cannot read or modify guest-order limits
     expect((await request(app).get("/staff/guest-order-limits").set("x-staff-session", staffToken)).status).toBe(403);
@@ -1068,7 +1074,7 @@ describe("Security Hardening & Anti-Bot Suite", () => {
     expect(thirdBlocked.status).toBe(429);
     expect(thirdBlocked.body.code).toBe("ORDER_HOURLY_LIMIT_EXCEEDED");
 
-    // POS/staff order from same IP remains exempt even with cashier placeholder phone
+    // POS/staff order from same IP remains exempt even with cashier placeholder phone (requires active shift)
     const staffBypass = await request(app)
       .post("/orders")
       .set("x-test-enforce-ratelimit", "1")
@@ -1088,5 +1094,118 @@ describe("Security Hardening & Anti-Bot Suite", () => {
 
     const idx = fallbackUsers.findIndex((u) => u.id === staffId);
     if (idx >= 0) fallbackUsers.splice(idx, 1);
+  });
+
+  it("enforces mandatory active shift for all non-owner staff actions, allows any approved staff to clock in/out, and locks immediately on owner force-end", async () => {
+    const ownerToken = createSessionToken(1);
+    const ordStaffId = 9941;
+    const invStaffId = 9942;
+    fallbackUsers.push(
+      {
+        id: ordStaffId,
+        username: "gated_cashier",
+        fullName: "موظف مقفل",
+        email: "gated_ord@test.local",
+        passwordHash: hashPassword("StaffSecret123"),
+        role: "staff",
+        status: "approved",
+        staffAccess: true,
+        permissions: ["orders"],
+        tokenVersion: 1,
+      },
+      {
+        id: invStaffId,
+        username: "gated_inv",
+        fullName: "موظف مخزون مقفل",
+        email: "gated_inv@test.local",
+        passwordHash: hashPassword("StaffSecret123"),
+        role: "staff",
+        status: "approved",
+        staffAccess: true,
+        permissions: ["inventory"],
+        tokenVersion: 1,
+      },
+    );
+
+    const ordToken = createSessionToken(ordStaffId, undefined, 1);
+    const invToken = createSessionToken(invStaffId, undefined, 1);
+
+    // 1. Auth/shift lifecycle routes succeed without an active shift
+    expect((await request(app).get("/staff/access").set("x-staff-session", ordToken)).status).toBe(200);
+    const meBefore = await request(app).get("/shifts/me").set("x-staff-session", ordToken);
+    expect(meBefore.status).toBe(200);
+    expect(meBefore.body.activeShift).toBeNull();
+
+    // 2. All operational routes block non-owner staff without active shift (403 SHIFT_REQUIRED)
+    const getOrdersLocked = await request(app).get("/orders").set("x-staff-session", ordToken);
+    expect(getOrdersLocked.status).toBe(403);
+    expect(getOrdersLocked.body.code).toBe("SHIFT_REQUIRED");
+
+    const posLocked = await request(app)
+      .post("/orders")
+      .set("x-staff-session", ordToken)
+      .send({
+        customerName: "عميل مباشر",
+        phoneNumber: "01000000000",
+        pickupDate: "2026-04-20",
+        pickupTime: "استلام فوري (كاشير)",
+        createdBy: "admin",
+        orderType: "pos",
+        status: "delivered",
+        items: [{ categoryId: 1, quantity: 1, unit: "kilo" }],
+      });
+    expect(posLocked.status).toBe(403);
+    expect(posLocked.body.code).toBe("SHIFT_REQUIRED");
+
+    const bulkLocked = await request(app)
+      .post("/orders/bulk-status")
+      .set("x-staff-session", ordToken)
+      .send({ orderIds: [1], status: "accepted" });
+    expect(bulkLocked.status).toBe(403);
+    expect(bulkLocked.body.code).toBe("SHIFT_REQUIRED");
+
+    const invCatLocked = await request(app)
+      .post("/categories")
+      .set("x-staff-session", invToken)
+      .send({ name: "مرفوض", unit: "kilo", pricePerUnit: 150, stockQuantity: 10 });
+    expect(invCatLocked.status).toBe(403);
+    expect(invCatLocked.body.code).toBe("SHIFT_REQUIRED");
+
+    // 3. Public GET /categories returns public projection (no internal stockQuantity) for off-shift staff
+    const offShiftCats = await request(app).get("/categories").set("x-staff-session", invToken);
+    expect(offShiftCats.status).toBe(200);
+    expect(offShiftCats.body[0].stockQuantity).toBeUndefined();
+
+    // 4. Owner bypasses SHIFT_REQUIRED cleanly without opening a shift
+    expect((await request(app).get("/orders").set("x-staff-session", ownerToken)).status).toBe(200);
+    expect((await request(app).get("/dashboard/summary").set("x-staff-session", ownerToken)).status).toBe(200);
+
+    // 5. Inventory-only staff CAN clock in, access categories/orders, and clock out
+    const invStart = await request(app).post("/shifts/start").set("x-staff-session", invToken);
+    expect(invStart.status).toBe(201);
+    const onShiftCats = await request(app).get("/categories").set("x-staff-session", invToken);
+    expect(onShiftCats.status).toBe(200);
+    expect(onShiftCats.body[0].stockQuantity).toBeTypeOf("number");
+    expect((await request(app).post("/shifts/end").set("x-staff-session", invToken).send({})).status).toBe(200);
+
+    // 6. Staff starts shift -> operational access granted; Owner force-ends shift -> immediately locked again
+    const ordStart = await request(app).post("/shifts/start").set("x-staff-session", ordToken);
+    expect(ordStart.status).toBe(201);
+    expect((await request(app).get("/orders").set("x-staff-session", ordToken)).status).toBe(200);
+
+    const forceEnd = await request(app)
+      .post(`/shifts/${ordStart.body.shift.id}/force-end`)
+      .set("x-staff-session", ownerToken)
+      .send({ notes: "إنهاء إداري للاختبار" });
+    expect(forceEnd.status).toBe(200);
+
+    const lockedAfterForceEnd = await request(app).get("/orders").set("x-staff-session", ordToken);
+    expect(lockedAfterForceEnd.status).toBe(403);
+    expect(lockedAfterForceEnd.body.code).toBe("SHIFT_REQUIRED");
+
+    for (const id of [ordStaffId, invStaffId]) {
+      const i = fallbackUsers.findIndex((u) => u.id === id);
+      if (i >= 0) fallbackUsers.splice(i, 1);
+    }
   });
 });

@@ -1,6 +1,6 @@
 import { createContext, lazy, Suspense, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
+import { MutationCache, QueryCache, QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import { playOrderChime } from '@/lib/audio';
 import {
   formatCairoDisplayDate,
@@ -30,8 +30,8 @@ import {
   type OverrideApiError,
 } from '@/components/OverridePasswordModal';
 import {
+  ActiveShiftGuard,
   ShiftHeaderButton,
-  ShiftReminderBanner,
   useMyActiveShift,
   formatShiftClockTime,
   getStaffAuthHeaders,
@@ -172,7 +172,26 @@ import NotFound from '@/pages/not-found';
 import { Link, Redirect, Route, Router as WouterRouter, Switch, useLocation, useRoute, useSearch } from 'wouter';
 import './index.css';
 
+const isShiftRequiredError = (err: unknown): boolean =>
+  err instanceof ApiError &&
+  err.status === 403 &&
+  Boolean(err.data && typeof err.data === 'object' && (err.data as { code?: unknown }).code === 'SHIFT_REQUIRED');
+
 const queryClient = new QueryClient({
+  queryCache: new QueryCache({
+    onError: (err) => {
+      if (isShiftRequiredError(err)) {
+        void queryClient.invalidateQueries({ queryKey: ['/api/shifts/me'] });
+      }
+    },
+  }),
+  mutationCache: new MutationCache({
+    onError: (err) => {
+      if (isShiftRequiredError(err)) {
+        void queryClient.invalidateQueries({ queryKey: ['/api/shifts/me'] });
+      }
+    },
+  }),
   defaultOptions: {
     queries: {
       retry: (failureCount, err) => {
@@ -1699,7 +1718,7 @@ function AdminShell({ children }: { children: ReactNode }) {
   const access = useStaffAccess();
   const isOwner = access.role === 'owner';
   const canOrder = hasPermission(access, 'orders');
-  const myShiftQuery = useMyActiveShift(canOrder);
+  const myShiftQuery = useMyActiveShift(!isOwner || canOrder);
   const activeShift = myShiftQuery.data?.activeShift ?? null;
   const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
   const [signingOutWithShift, setSigningOutWithShift] = useState(false);
@@ -1937,7 +1956,7 @@ function AdminShell({ children }: { children: ReactNode }) {
             </button>
           )}
 
-          {canOrder && <ShiftHeaderButton language={language} t={t} />}
+          {(canOrder || !isOwner) && <ShiftHeaderButton language={language} t={t} />}
 
           {canOrder && (
             <button
@@ -2247,7 +2266,6 @@ function AdminShell({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
-      <ShiftReminderBanner canOrder={canOrder} t={t} />
       <main className="p-4 lg:p-8">{children}</main>
       <ChangePasswordDialog isOpen={changePasswordOpen} onClose={() => setChangePasswordOpen(false)} />
       <OverridePasswordSettingsDialog
@@ -11319,8 +11337,8 @@ function OwnerOnlyGuard({ children }: { children: ReactNode }) {
 }
 
 function AdminGuard({ children }: { children: ReactNode }) {
-  const { isLoaded, isSignedIn, clearLocalSession } = useUnifiedAuth();
-  const { language } = useLanguage();
+  const { isLoaded, isSignedIn, clearLocalSession, signOut } = useUnifiedAuth();
+  const { language, t } = useLanguage();
   const staffAccessQuery = useGetStaffAccess({
     query: {
       queryKey: getGetStaffAccessQueryKey(),
@@ -11352,7 +11370,20 @@ function AdminGuard({ children }: { children: ReactNode }) {
   }
   if (isClerkEnabled && staffAccessQuery.data?.setupAvailable) return <OwnerSetupPage />;
   if (!staffAccessQuery.data?.staffAccess) return <AdminAccessDenied />;
-  return <StaffAccessProvider access={staffAccessQuery.data}>{children}</StaffAccessProvider>;
+  return (
+    <StaffAccessProvider access={staffAccessQuery.data}>
+      <ActiveShiftGuard
+        access={staffAccessQuery.data}
+        language={language}
+        t={t}
+        onSignOut={() => {
+          void signOut({ redirectUrl: basePath || '/' });
+        }}
+      >
+        {children}
+      </ActiveShiftGuard>
+    </StaffAccessProvider>
+  );
 }
 
 function AdminHome() {
