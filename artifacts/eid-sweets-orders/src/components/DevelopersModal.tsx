@@ -139,9 +139,11 @@ export function DevelopersModal({
 
 export function StorefrontDeveloperCredit({
   language,
+  variant = 'footer',
   className = '',
 }: {
   language: Language;
+  variant?: 'footer' | 'header';
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -149,16 +151,32 @@ export function StorefrontDeveloperCredit({
 
   return (
     <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        className={`inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card/70 px-3 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary ${className}`}
-      >
-        <Code2 size={12} className="text-primary" />
-        <span>
-          {isAr ? 'تطوير وتصميم فريق العمل' : 'Designed & Developed by the Team'}
-        </span>
-      </button>
+      {variant === 'header' ? (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          title={isAr ? 'فريق التطوير' : 'Developers'}
+          aria-label={isAr ? 'فريق التطوير' : 'Developers'}
+          data-testid="button-developers-header"
+          className={`inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[36px] sm:min-h-[36px] gap-1 rounded-xl text-xs font-semibold text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:px-3 sm:py-2 sm:text-sm ${className}`}
+        >
+          <Code2 size={15} className="shrink-0" />
+          <span className="hidden sm:inline">
+            {isAr ? 'المطورون' : 'Developers'}
+          </span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className={`inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card/70 px-3 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary ${className}`}
+        >
+          <Code2 size={12} className="text-primary" />
+          <span>
+            {isAr ? 'تطوير وتصميم فريق العمل' : 'Designed & Developed by the Team'}
+          </span>
+        </button>
+      )}
       <DevelopersModal
         open={open}
         language={language}

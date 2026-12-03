@@ -15,7 +15,7 @@ export const DEVELOPERS: readonly DeveloperProfile[] = [
   {
     id: 'hazem-elsehrawy',
     nameEn: 'Hazem Elsehrawy',
-    nameAr: 'حازم الصحراوي',
+    nameAr: 'حازم السحراوي',
     roleEn: 'Full-Stack Developer',
     roleAr: 'مطور ويب متكامل',
     initials: 'HE',
@@ -25,7 +25,7 @@ export const DEVELOPERS: readonly DeveloperProfile[] = [
   {
     id: 'ahmed-khouh',
     nameEn: 'Ahmed Khouh',
-    nameAr: 'أحمد خوح',
+    nameAr: 'احمد خوخ',
     roleEn: 'Full-Stack Developer',
     roleAr: 'مطور ويب متكامل',
     initials: 'AK',

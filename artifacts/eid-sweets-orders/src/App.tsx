@@ -2372,7 +2372,7 @@ function AdminShell({ children }: { children: ReactNode }) {
 }
 
 function PublicHeader() {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   return (
     <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-border/40 bg-background/90 px-2.5 py-2 backdrop-blur-md sm:px-6 sm:py-4 md:px-10">
       <Link href="/" data-testid="link-home-logo" className="min-w-0 shrink">
@@ -2389,6 +2389,7 @@ function PublicHeader() {
           <ClipboardList size={15} className="shrink-0" />
           <span className="hidden sm:inline">{t('trackOrder')}</span>
         </Link>
+        <StorefrontDeveloperCredit language={language} variant="header" />
         <LanguageToggle />
       </nav>
     </header>
