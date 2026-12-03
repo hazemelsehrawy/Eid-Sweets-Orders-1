@@ -5,6 +5,11 @@ import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams, validat
 import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from "./cart";
 import { aggregateKitchenItems, formatReceiptPickupTime, isCashierOrder, sanitizeCsvCell } from "./admin-helpers";
 import { getWhatsAppLink } from "./whatsapp";
+import {
+  DEVELOPERS,
+  getDeveloperTelHref,
+  getDeveloperWhatsAppHref,
+} from "./developers";
 import { copy } from "../locales";
 import {
   normalizeWhatsAppNumber,
@@ -367,5 +372,36 @@ describe("Cart Sanitization, Half-Kilo Parity, Hijri Boundaries & WhatsApp", () 
     expect(validateEgyptianMobileNumber("01000000000").valid).toBe(false);
     expect(validateEgyptianMobileNumber("01111111111").valid).toBe(false);
     expect(validateEgyptianMobileNumber("01222222222").valid).toBe(false);
+  });
+});
+
+describe("developers config & contact links", () => {
+  it("lists both full-stack developers with valid +2010 E.164 phone numbers", () => {
+    expect(DEVELOPERS).toHaveLength(2);
+    expect(DEVELOPERS.map((d) => d.id)).toEqual(["hazem-elsehrawy", "ahmed-khouh"]);
+    for (const dev of DEVELOPERS) {
+      expect(dev.phoneE164).toMatch(/^\+2010\d{8}$/);
+      expect(dev.nameEn.trim().length).toBeGreaterThan(0);
+      expect(dev.nameAr.trim().length).toBeGreaterThan(0);
+      expect(dev.roleEn).toBe("Full-Stack Developer");
+      expect(dev.roleAr).toBe("مطور ويب متكامل");
+    }
+  });
+
+  it("builds safe WhatsApp and tel contact URLs for both Arabic and English", () => {
+    const [hazem, ahmed] = DEVELOPERS;
+
+    const hazemWaAr = getDeveloperWhatsAppHref(hazem, "ar");
+    const hazemWaEn = getDeveloperWhatsAppHref(hazem, "en");
+    const ahmedWaEn = getDeveloperWhatsAppHref(ahmed, "en");
+
+    expect(hazemWaAr).toMatch(/^https:\/\/wa\.me\/201012264705\?text=/);
+    expect(decodeURIComponent(hazemWaAr.split("text=")[1])).toContain(hazem.nameAr);
+    expect(hazemWaEn).toMatch(/^https:\/\/wa\.me\/201012264705\?text=/);
+    expect(decodeURIComponent(hazemWaEn.split("text=")[1])).toContain(hazem.nameEn);
+    expect(ahmedWaEn).toMatch(/^https:\/\/wa\.me\/201014374814\?text=/);
+
+    expect(getDeveloperTelHref(hazem)).toBe("tel:+201012264705");
+    expect(getDeveloperTelHref(ahmed)).toBe("tel:+201014374814");
   });
 });

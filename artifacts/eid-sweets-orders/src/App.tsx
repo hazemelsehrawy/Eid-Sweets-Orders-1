@@ -14,6 +14,7 @@ import { getWhatsAppLink } from '@/lib/whatsapp';
 import { PrintableReceipt } from '@/components/receipt/PrintableReceipt';
 import { StaffPortalShareCard, STAFF_PORTAL_PATH } from '@/components/StaffPortalShareCard';
 import { GuestOrderLimitSettingsCard } from '@/components/GuestOrderLimitSettingsCard';
+import { StorefrontDeveloperCredit } from '@/components/DevelopersModal';
 import { UnifiedAuthContext, useUnifiedAuth } from '@/lib/auth-context';
 import {
   HoneypotField,
@@ -3085,6 +3086,9 @@ function HomePage() {
                   ? `© ${new Date().getFullYear()} حلويات فتوح — لخدمتكم طوال أيام العيد`
                   : `© ${new Date().getFullYear()} Fatouh Sweets — Fresh Eid Sweets`}
               </p>
+              <div className="mt-3">
+                <StorefrontDeveloperCredit language={language} />
+              </div>
             </footer>
           </>
         )}
@@ -4370,6 +4374,17 @@ function TrackPage() {
             </div>
           )
         ) : null}
+
+        <footer className="mt-14 border-t border-border/60 pt-6 pb-4 text-center text-xs text-muted-foreground">
+          <p className="text-[11px]">
+            {language === 'ar'
+              ? `© ${new Date().getFullYear()} حلويات فتوح — لخدمتكم طوال أيام العيد`
+              : `© ${new Date().getFullYear()} Fatouh Sweets — Fresh Eid Sweets`}
+          </p>
+          <div className="mt-3">
+            <StorefrontDeveloperCredit language={language} />
+          </div>
+        </footer>
       </main>
     </div>
   );
