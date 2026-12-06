@@ -1456,4 +1456,120 @@ describe("Collected Order Override Password Protection", () => {
     expect(revokedRes.status).toBe(200);
     expect(revokedRes.body.staffAccess).toBe(false);
   });
+
+  it("Optional Quarter Kilo (0.25 kg): rejects disabled/box items, reserves separate stock, calculates price, and aggregates analytics", async () => {
+    const ownerToken = createSessionToken(1);
+
+    // 1. Reject quarter_kilo on box item (category 3) and kilo item without quarterKiloEnabled (category 1)
+    const boxReject = await request(app).post("/orders").send({
+      customerName: "عميل ربع كيلو مرفوض",
+      phoneNumber: "01055551111",
+      pickupDate: "2026-04-15",
+      pickupTime: "12:00",
+      items: [{ categoryId: 3, quantity: 1, unit: "quarter_kilo" }],
+      createdBy: "guest",
+    });
+    expect(boxReject.status).toBe(409);
+    expect(boxReject.body.error).toContain("ربع كيلو");
+
+    const disabledKiloReject = await request(app).post("/orders").send({
+      customerName: "عميل ربع كيلو غير مفعل",
+      phoneNumber: "01055551112",
+      pickupDate: "2026-04-15",
+      pickupTime: "12:00",
+      items: [{ categoryId: 1, quantity: 1, unit: "quarter_kilo" }],
+      createdBy: "guest",
+    });
+    expect(disabledKiloReject.status).toBe(409);
+    expect(disabledKiloReject.body.error).toContain("ربع كيلو");
+
+    // 2. Create new kilo dessert with quarterKiloEnabled = true (blank quarterKiloPrice -> 250 / 4 = 62.5)
+    const createCatRes = await request(app)
+      .post("/categories")
+      .set("x-staff-session", ownerToken)
+      .send({
+        name: "كحك بالمكسرات جديد",
+        unit: "kilo",
+        pricePerUnit: 250,
+        stockQuantity: 10,
+        lowStockThreshold: 2,
+        halfKiloPrice: 130,
+        halfKiloStock: 6,
+        halfKiloThreshold: 2,
+        quarterKiloEnabled: true,
+        quarterKiloPrice: null,
+        quarterKiloStock: 8,
+        quarterKiloThreshold: 2,
+      });
+    expect(createCatRes.status).toBe(201);
+    const newCatId = createCatRes.body.id;
+    expect(createCatRes.body.quarterKiloEnabled).toBe(true);
+    expect(createCatRes.body.quarterKiloStock).toBe(8);
+
+    // 3. Place pending guest order with quarter_kilo (2 x 62.5 = 125) and verify reserved & available quarter stock
+    const quarterOrderRes = await request(app).post("/orders").send({
+      customerName: "عميل ربع كيلو متاح",
+      phoneNumber: "01055552222",
+      pickupDate: "2026-03-10",
+      pickupTime: "14:00",
+      items: [{ categoryId: newCatId, quantity: 2, unit: "quarter_kilo" }],
+      createdBy: "guest",
+    });
+    expect(quarterOrderRes.status).toBe(201);
+    expect(quarterOrderRes.body.totalPrice).toBe(125);
+    expect(quarterOrderRes.body.items[0].unit).toBe("quarter_kilo");
+
+    const catsAfterPending = await request(app)
+      .get("/categories")
+      .set("x-staff-session", ownerToken);
+    expect(catsAfterPending.status).toBe(200);
+    const createdRow = catsAfterPending.body.find((c: any) => c.id === newCatId);
+    expect(createdRow.reservedQuarterKiloStock).toBe(2);
+    expect(createdRow.availableQuarterKiloStock).toBe(6);
+
+    // 4. Reject oversized quarter_kilo demand exceeding remaining 6 units
+    const overStockRes = await request(app).post("/orders").send({
+      customerName: "عميل كمية زائدة",
+      phoneNumber: "01055553333",
+      pickupDate: "2026-03-10",
+      pickupTime: "15:00",
+      items: [{ categoryId: newCatId, quantity: 7, unit: "quarter_kilo" }],
+      createdBy: "guest",
+    });
+    expect(overStockRes.status).toBe(409);
+
+    // 5. Update custom quarterKiloPrice, create delivered order, verify analytics quarterKilosSold & totalWeightKg
+    const patchCatRes = await request(app)
+      .patch(`/categories/${newCatId}`)
+      .set("x-staff-session", ownerToken)
+      .send({ quarterKiloPrice: 70 });
+    expect(patchCatRes.status).toBe(200);
+    expect(patchCatRes.body.quarterKiloPrice).toBe(70);
+
+    const quarterDate = "2026-01-20";
+    const deliveredQuarterOrder = await request(app)
+      .post("/orders")
+      .set("x-staff-session", ownerToken)
+      .send({
+        customerName: "عميل كاشير ربع كيلو",
+        phoneNumber: "01055554444",
+        pickupDate: quarterDate,
+        pickupTime: "استلام فوري (كاشير)",
+        status: "delivered",
+        createdBy: "admin",
+        items: [{ categoryId: newCatId, quantity: 3, unit: "quarter_kilo" }],
+      });
+    expect(deliveredQuarterOrder.status).toBe(201);
+    expect(deliveredQuarterOrder.body.totalPrice).toBe(210);
+
+    const analyticsRes = await request(app)
+      .get(`/dashboard/analytics?timeframe=custom&date=${quarterDate}&statusMode=delivered`)
+      .set("x-staff-session", ownerToken);
+    expect(analyticsRes.status).toBe(200);
+    expect(analyticsRes.body.summary.totalWeightKg).toBe(0.75);
+    const catAnalytics = analyticsRes.body.categoryTotals.find((c: any) => c.categoryId === newCatId);
+    expect(catAnalytics).toBeDefined();
+    expect(catAnalytics.quarterKilosSold).toBe(3);
+    expect(catAnalytics.totalWeightKg).toBe(0.75);
+  });
 });

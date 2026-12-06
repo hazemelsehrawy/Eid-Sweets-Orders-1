@@ -6,6 +6,7 @@
  * OpenAPI spec version: 0.1.0
  */
 import type { OrderInputCreatedBy } from './orderInputCreatedBy';
+import type { OrderInputDeliveryMethod } from './orderInputDeliveryMethod';
 import type { OrderInputOrderType } from './orderInputOrderType';
 import type { OrderInputStatus } from './orderInputStatus';
 import type { OrderItemInput } from './orderItemInput';
@@ -27,6 +28,12 @@ export interface OrderInput {
      * @maxLength 32
      */
   pickupTime: string;
+  deliveryMethod?: OrderInputDeliveryMethod;
+  /**
+     * @maxLength 300
+     * @nullable
+     */
+  deliveryAddress?: string | null;
   notes?: string;
   depositAmount?: number;
   paymentMethod?: string;

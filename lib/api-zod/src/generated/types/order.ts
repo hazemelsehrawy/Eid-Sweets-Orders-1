@@ -6,6 +6,7 @@
  * OpenAPI spec version: 0.1.0
  */
 import type { OrderCreatedBy } from './orderCreatedBy';
+import type { OrderDeliveryMethod } from './orderDeliveryMethod';
 import type { OrderItem } from './orderItem';
 import type { OrderStatus } from './orderStatus';
 
@@ -16,6 +17,9 @@ export interface Order {
   phoneNumber: string;
   pickupDate: Date;
   pickupTime: string;
+  deliveryMethod?: OrderDeliveryMethod;
+  /** @nullable */
+  deliveryAddress?: string | null;
   status: OrderStatus;
   /** @nullable */
   notes: string | null;

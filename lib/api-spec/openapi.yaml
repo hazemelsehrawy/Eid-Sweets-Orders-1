@@ -459,17 +459,23 @@ components:
         name: { type: string }
         unit:
           type: string
-          enum: [kilo, half_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece]
         pricePerUnit: { type: number }
         stockQuantity: { type: number }
         lowStockThreshold: { type: number }
         halfKiloPrice: { type: number, nullable: true }
         halfKiloStock: { type: number }
         halfKiloThreshold: { type: number }
+        quarterKiloEnabled: { type: boolean }
+        quarterKiloPrice: { type: number, nullable: true }
+        quarterKiloStock: { type: number }
+        quarterKiloThreshold: { type: number }
         availableStock: { type: number }
         availableHalfKiloStock: { type: number }
+        availableQuarterKiloStock: { type: number }
         reservedStock: { type: number }
         reservedHalfKiloStock: { type: number }
+        reservedQuarterKiloStock: { type: number }
         imageUrl: { type: string, nullable: true }
         isActive: { type: boolean }
     CategoryInput:
@@ -479,13 +485,17 @@ components:
         name: { type: string, minLength: 1, maxLength: 160 }
         unit:
           type: string
-          enum: [kilo, half_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece]
         pricePerUnit: { type: number, minimum: 0 }
         stockQuantity: { type: number, minimum: 0 }
         lowStockThreshold: { type: number, minimum: 0, default: 5 }
         halfKiloPrice: { type: number, nullable: true }
         halfKiloStock: { type: number }
         halfKiloThreshold: { type: number }
+        quarterKiloEnabled: { type: boolean }
+        quarterKiloPrice: { type: number, nullable: true }
+        quarterKiloStock: { type: number }
+        quarterKiloThreshold: { type: number }
         imageUrl: { type: string, nullable: true }
     CategoryUpdate:
       type: object
@@ -493,13 +503,18 @@ components:
         name: { type: string, minLength: 1, maxLength: 160 }
         unit:
           type: string
-          enum: [kilo, half_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece]
         pricePerUnit: { type: number, minimum: 0 }
         stockQuantity: { type: number, minimum: 0 }
         lowStockThreshold: { type: number, minimum: 0 }
         halfKiloPrice: { type: number, nullable: true }
         halfKiloStock: { type: number }
         halfKiloThreshold: { type: number }
+        quarterKiloEnabled: { type: boolean }
+        quarterKiloPrice: { type: number, nullable: true }
+        quarterKiloStock: { type: number }
+        quarterKiloThreshold: { type: number }
+        quarterKiloStockDelta: { type: number }
         imageUrl: { type: string, nullable: true }
         isActive: { type: boolean }
     OrderStatus:
@@ -514,7 +529,7 @@ components:
         categoryName: { type: string }
         unit:
           type: string
-          enum: [kilo, half_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece]
         quantity: { type: number }
         subtotal: { type: number }
     Order:
@@ -590,7 +605,7 @@ components:
         quantity: { type: number, minimum: 0.25 }
         unit:
           type: string
-          enum: [kilo, half_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece]
     OrderUpdate:
       type: object
       properties:
@@ -729,6 +744,7 @@ components:
         totalWeightKg: { type: number }
         kilosSold: { type: number }
         halfKilosSold: { type: number }
+        quarterKilosSold: { type: number }
         boxesSold: { type: number }
         piecesSold: { type: number }
         ordersCount: { type: integer }

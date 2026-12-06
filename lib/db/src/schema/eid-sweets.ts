@@ -18,7 +18,7 @@ import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
-export const categoryUnitEnum = pgEnum("category_unit", ["kilo", "half_kilo", "box", "piece"]);
+export const categoryUnitEnum = pgEnum("category_unit", ["kilo", "half_kilo", "quarter_kilo", "box", "piece"]);
 export const orderStatusEnum = pgEnum("order_status", [
   "pending",
   "accepted",
@@ -42,12 +42,17 @@ export const categoriesTable = pgTable(
     halfKiloPrice: numeric("half_kilo_price", { precision: 10, scale: 2 }),
     halfKiloStock: numeric("half_kilo_stock", { precision: 10, scale: 2 }).notNull().default("0"),
     halfKiloThreshold: numeric("half_kilo_threshold", { precision: 10, scale: 2 }).notNull().default("5"),
+    quarterKiloEnabled: boolean("quarter_kilo_enabled").notNull().default(false),
+    quarterKiloPrice: numeric("quarter_kilo_price", { precision: 10, scale: 2 }),
+    quarterKiloStock: numeric("quarter_kilo_stock", { precision: 10, scale: 2 }).notNull().default("0"),
+    quarterKiloThreshold: numeric("quarter_kilo_threshold", { precision: 10, scale: 2 }).notNull().default("5"),
     isActive: boolean("is_active").notNull().default(true),
   },
   (table) => [
     index("categories_is_active_idx").on(table.isActive),
     check("categories_stock_quantity_check", sql`${table.stockQuantity} >= 0`),
     check("categories_half_kilo_stock_check", sql`${table.halfKiloStock} >= 0`),
+    check("categories_quarter_kilo_stock_check", sql`${table.quarterKiloStock} >= 0`),
   ],
 );
 

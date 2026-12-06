@@ -8,7 +8,12 @@ import {
   parseOrdersQueryParams,
   validateEgyptianMobileNumber,
 } from '@/lib/format';
-import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from '@/lib/cart';
+import {
+  getHalfKiloPrice,
+  getQuarterKiloPrice,
+  normalizeDigitsToAscii,
+  sanitizeCart,
+} from '@/lib/cart';
 import { aggregateKitchenItems, isCashierOrder, sanitizeCsvCell } from '@/lib/admin-helpers';
 import { getWhatsAppLink } from '@/lib/whatsapp';
 import { PrintableReceipt } from '@/components/receipt/PrintableReceipt';
@@ -446,8 +451,20 @@ const statusTone: Record<string, string> = {
   ready: 'bg-[hsl(34_65%_48%/0.18)] text-[hsl(34_65%_35%)]',
   delivered: 'bg-[hsl(164_31%_18%/0.1)] text-[hsl(164_31%_28%)]',
 };
-const unitLabels: Record<string, string> = { kilo: 'kg', half_kilo: '0.5 kg', box: 'box', piece: 'piece' };
-const unitLabelsAr: Record<string, string> = { kilo: 'كيلو', half_kilo: 'نصف كيلو', box: 'علبة', piece: 'قطعة' };
+const unitLabels: Record<string, string> = {
+  kilo: 'kg',
+  half_kilo: '0.5 kg',
+  quarter_kilo: '0.25 kg',
+  box: 'box',
+  piece: 'piece',
+};
+const unitLabelsAr: Record<string, string> = {
+  kilo: 'كيلو',
+  half_kilo: 'نصف كيلو',
+  quarter_kilo: 'ربع كيلو',
+  box: 'علبة',
+  piece: 'قطعة',
+};
 const getUnitLabel = (unit: string, language: Language) => (language === 'ar' ? unitLabelsAr[unit] : unitLabels[unit]) || unit;
 
 const paymentMethodLabelsAr: Record<string, string> = {
@@ -959,7 +976,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     const lines: Array<{
       categoryId: number;
       category: Category;
-      unit: 'kilo' | 'half_kilo' | 'box' | 'piece';
+      unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
       quantity: number;
       unitPrice: number;
       subtotal: number;
@@ -967,17 +984,22 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     }> = [];
     for (const [key, qty] of Object.entries(cart)) {
       if (qty <= 0) continue;
-      const [idStr, unit] = key.split(':') as [string, 'kilo' | 'half_kilo' | 'box' | 'piece'];
+      const [idStr, unit] = key.split(':') as [string, 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece'];
       const cat = activeCategories.find((c) => c.id === Number(idStr));
       if (!cat) continue;
-      const unitPrice = unit === 'half_kilo' ? getHalfKiloPrice(cat) : cat.pricePerUnit;
+      const unitPrice =
+        unit === 'half_kilo'
+          ? getHalfKiloPrice(cat)
+          : unit === 'quarter_kilo'
+            ? getQuarterKiloPrice(cat)
+            : cat.pricePerUnit;
       lines.push({
         categoryId: cat.id,
         category: cat,
         unit,
         quantity: qty,
         unitPrice,
-        subtotal: qty * unitPrice,
+        subtotal: Number((qty * unitPrice).toFixed(2)),
         key,
       });
     }
@@ -997,7 +1019,9 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     const maxAvail = cat
       ? unit === 'half_kilo'
         ? (cat.availableHalfKiloStock ?? cat.halfKiloStock ?? 0)
-        : (cat.availableStock ?? cat.stockQuantity)
+        : unit === 'quarter_kilo'
+          ? (cat.availableQuarterKiloStock ?? cat.quarterKiloStock ?? 0)
+          : (cat.availableStock ?? cat.stockQuantity)
       : Infinity;
     setCart((curr) => {
       const nextRaw = Math.max(0, (curr[key] || 0) + delta);
@@ -1103,6 +1127,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
 
   const getUnitBadge = (unit: string) => {
     if (unit === 'half_kilo') return language === 'ar' ? '½ كجم' : '0.5 kg';
+    if (unit === 'quarter_kilo') return language === 'ar' ? '¼ كجم' : '0.25 kg';
     if (unit === 'kilo') return language === 'ar' ? 'كجم' : '1 kg';
     if (unit === 'box') return language === 'ar' ? 'علبة' : 'Box';
     if (unit === 'piece') return language === 'ar' ? 'قطعة' : 'Pc';
@@ -1240,12 +1265,18 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                   {filteredCategories.map((cat) => {
                     const isKilo = cat.unit === 'kilo';
+                    const quarterEnabled = isKilo && Boolean(cat.quarterKiloEnabled);
                     const regAvail = cat.availableStock ?? cat.stockQuantity;
                     const halfAvail = cat.availableHalfKiloStock ?? cat.halfKiloStock ?? 0;
+                    const quarterAvail = cat.availableQuarterKiloStock ?? cat.quarterKiloStock ?? 0;
                     const kiloDisabled = regAvail <= 0 || (cart[`${cat.id}:kilo`] || 0) >= regAvail;
                     const halfDisabled = halfAvail <= 0 || (cart[`${cat.id}:half_kilo`] || 0) >= halfAvail;
+                    const quarterDisabled =
+                      quarterAvail <= 0 || (cart[`${cat.id}:quarter_kilo`] || 0) >= quarterAvail;
                     const singleDisabled = regAvail <= 0 || (cart[`${cat.id}:${cat.unit}`] || 0) >= regAvail;
-                    const isSoldOut = isKilo ? (regAvail <= 0 && halfAvail <= 0) : regAvail <= 0;
+                    const isSoldOut = isKilo
+                      ? regAvail <= 0 && halfAvail <= 0 && (!quarterEnabled || quarterAvail <= 0)
+                      : regAvail <= 0;
 
                     return (
                       <div
@@ -1286,7 +1317,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
 
                         {/* Quick Add Buttons */}
                         {isKilo ? (
-                          <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                          <div className={`mt-2.5 grid gap-1.5 ${quarterEnabled ? 'grid-cols-3' : 'grid-cols-2'}`}>
                             <button
                               type="button"
                               disabled={kiloDisabled}
@@ -1309,6 +1340,19 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                               <Plus size={12} />
                               <span>{t('quickAddHalfKilo')}</span>
                             </button>
+                            {quarterEnabled && (
+                              <button
+                                type="button"
+                                disabled={quarterDisabled}
+                                data-testid={`pos-add-quarter-kilo-${cat.id}`}
+                                onClick={() => add(cat.id, 'quarter_kilo', 1)}
+                                className="flex items-center justify-center gap-1 rounded-xl bg-amber-500/15 hover:bg-amber-600 hover:text-white py-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-all active:scale-95 disabled:opacity-40 disabled:pointer-events-none"
+                                title={t('quickAddQuarterKilo')}
+                              >
+                                <Plus size={12} />
+                                <span>{t('quickAddQuarterKilo')}</span>
+                              </button>
+                            )}
                           </div>
                         ) : (
                           <button
@@ -2543,7 +2587,7 @@ function HomePage() {
   const cartLines = useMemo(() => {
     const lines: Array<{
       category: Category;
-      unit: 'kilo' | 'half_kilo' | 'box' | 'piece';
+      unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
       quantity: number;
       unitPrice: number;
       lineTotal: number;
@@ -2551,12 +2595,18 @@ function HomePage() {
     }> = [];
     for (const [key, qty] of Object.entries(cart)) {
       if (!Number.isFinite(qty) || qty <= 0) continue;
-      const [idStr, unit] = key.split(':') as [string, 'kilo' | 'half_kilo' | 'box' | 'piece'];
+      const [idStr, unit] = key.split(':') as [string, 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece'];
       const cat = activeCategories.find((c) => c.id === Number(idStr));
       if (!cat) continue;
       if (unit === 'half_kilo' && cat.unit !== 'kilo') continue;
-      if (unit !== 'half_kilo' && unit !== cat.unit) continue;
-      const unitPrice = unit === 'half_kilo' ? getHalfKiloPrice(cat) : cat.pricePerUnit;
+      if (unit === 'quarter_kilo' && (cat.unit !== 'kilo' || !cat.quarterKiloEnabled)) continue;
+      if (unit !== 'half_kilo' && unit !== 'quarter_kilo' && unit !== cat.unit) continue;
+      const unitPrice =
+        unit === 'half_kilo'
+          ? getHalfKiloPrice(cat)
+          : unit === 'quarter_kilo'
+            ? getQuarterKiloPrice(cat)
+            : cat.pricePerUnit;
       lines.push({
         category: cat,
         unit,
@@ -2789,7 +2839,9 @@ function HomePage() {
                             <div className="absolute top-3 start-3 z-10">
                               <span className="inline-flex items-center rounded-lg bg-[hsl(164_31%_18%/0.9)] px-2.5 py-1 text-xs font-bold text-[hsl(38_74%_63%)] shadow-md backdrop-blur-sm border border-[hsl(38_74%_63%/0.35)]">
                                 {isKiloCategory
-                                  ? (language === 'ar' ? 'كيلو / نصف كيلو' : 'kg / 0.5 kg')
+                                  ? category.quarterKiloEnabled
+                                    ? (language === 'ar' ? 'كيلو / نصف / ربع كيلو' : 'kg / 0.5 / 0.25 kg')
+                                    : (language === 'ar' ? 'كيلو / نصف كيلو' : 'kg / 0.5 kg')
                                   : getUnitLabel(category.unit, language)}
                               </span>
                             </div>
@@ -2800,6 +2852,7 @@ function HomePage() {
                                   {isKiloCategory ? (
                                     <>
                                       {formatMoney(category.pricePerUnit)} / {t('kiloUnit')} · {formatMoney(getHalfKiloPrice(category))} / {t('halfKiloUnit')}
+                                      {category.quarterKiloEnabled ? ` · ${formatMoney(getQuarterKiloPrice(category))} / ${t('quarterKiloUnit')}` : ''}
                                     </>
                                   ) : (
                                     <>
@@ -2910,6 +2963,58 @@ function HomePage() {
                                     </div>
                                   );
                                 })()}
+
+                                {/* Quarter Kilo Option (Optional per kilo item) */}
+                                {category.quarterKiloEnabled &&
+                                  (() => {
+                                    const quarterPrice = getQuarterKiloPrice(category);
+                                    const availQuarter =
+                                      category.availableQuarterKiloStock !== undefined
+                                        ? category.availableQuarterKiloStock
+                                        : (category.quarterKiloStock ?? 0);
+                                    const currentQuarterQty = cart[`${category.id}:quarter_kilo`] || 0;
+                                    return (
+                                      <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2 rounded-xl bg-muted/40 border border-border/50">
+                                        <div>
+                                          <div className="flex items-center gap-1.5">
+                                            <span className="text-xs font-bold text-foreground">{t('quarterKiloUnit')}</span>
+                                            <span className="text-[11px] font-mono text-muted-foreground">({formatMoney(quarterPrice)})</span>
+                                          </div>
+                                          <span className={`block text-[11px] font-semibold ${availQuarter > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-[hsl(3_58%_48%)]'}`}>
+                                            {availQuarter > 0 ? t('available') : t('unavailable')}
+                                          </span>
+                                        </div>
+                                        <div className="flex items-center gap-1.5">
+                                          {currentQuarterQty > 0 ? (
+                                            <>
+                                              <button
+                                                type="button"
+                                                aria-label={language === 'ar' ? `تقليل ${category.name} ربع كيلو` : `Decrease ${category.name} 0.25 kg`}
+                                                data-testid={`button-decrease-${category.id}-quarter`}
+                                                onClick={() => add(category.id, 'quarter_kilo', -1)}
+                                                className="grid size-7 place-items-center rounded-lg border border-border font-bold hover:bg-muted transition-colors text-sm"
+                                              >
+                                                −
+                                              </button>
+                                              <span data-testid={`text-quantity-${category.id}-quarter`} className="w-5 text-center text-xs font-bold">
+                                                {currentQuarterQty}
+                                              </span>
+                                            </>
+                                          ) : null}
+                                          <button
+                                            type="button"
+                                            aria-label={language === 'ar' ? `زيادة ${category.name} ربع كيلو` : `Add ${category.name} 0.25 kg`}
+                                            data-testid={`button-add-${category.id}-quarter`}
+                                            disabled={availQuarter <= 0 || currentQuarterQty >= availQuarter}
+                                            onClick={() => add(category.id, 'quarter_kilo', 1)}
+                                            className="inline-flex items-center gap-1 rounded-lg bg-[hsl(164_31%_24%)] px-2.5 py-1.5 text-xs font-bold text-[hsl(38_74%_63%)] hover:opacity-90 transition-all disabled:cursor-not-allowed disabled:opacity-40"
+                                          >
+                                            {currentQuarterQty > 0 ? <Plus size={14} /> : t('addQuarterKilo')}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()}
                               </div>
                             ) : (
                               (() => {
@@ -3176,7 +3281,7 @@ function OrderDetails({
   total: number;
   cartLines: Array<{
     category: Category;
-    unit: 'kilo' | 'half_kilo' | 'box' | 'piece';
+    unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
     quantity: number;
     unitPrice: number;
     lineTotal: number;
@@ -7615,7 +7720,7 @@ function StockDemandPage() {
   // Quick Restock Dialog state
   const [restockTarget, setRestockTarget] = useState<{
     category: Category;
-    unit: 'kilo' | 'half_kilo' | 'box' | 'piece';
+    unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
   } | null>(null);
   const [restockAmount, setRestockAmount] = useState<string>('');
 
@@ -7649,9 +7754,10 @@ function StockDemandPage() {
   }, [activeOrders, dateFilter, todayStr, tomorrowStr]);
 
   // Build demand aggregates partitioned by categoryId and unit
-  const { kiloDemandMap, halfKiloDemandMap, regularDemandMap } = useMemo(() => {
+  const { kiloDemandMap, halfKiloDemandMap, quarterKiloDemandMap, regularDemandMap } = useMemo(() => {
     const kiloMap = new Map<number, { total: number; orders: Array<{ order: Order; quantity: number }> }>();
     const halfKiloMap = new Map<number, { total: number; orders: Array<{ order: Order; quantity: number }> }>();
+    const quarterKiloMap = new Map<number, { total: number; orders: Array<{ order: Order; quantity: number }> }>();
     const regMap = new Map<number, { total: number; orders: Array<{ order: Order; quantity: number }> }>();
 
     for (const order of filteredOrders) {
@@ -7665,6 +7771,11 @@ function StockDemandPage() {
           entry.total += item.quantity;
           entry.orders.push({ order, quantity: item.quantity });
           halfKiloMap.set(catId, entry);
+        } else if (item.unit === 'quarter_kilo') {
+          const entry = quarterKiloMap.get(catId) || { total: 0, orders: [] };
+          entry.total += item.quantity;
+          entry.orders.push({ order, quantity: item.quantity });
+          quarterKiloMap.set(catId, entry);
         } else if (item.unit === 'kilo' || (isKiloCat && !item.unit)) {
           const entry = kiloMap.get(catId) || { total: 0, orders: [] };
           entry.total += item.quantity;
@@ -7679,7 +7790,12 @@ function StockDemandPage() {
         }
       }
     }
-    return { kiloDemandMap: kiloMap, halfKiloDemandMap: halfKiloMap, regularDemandMap: regMap };
+    return {
+      kiloDemandMap: kiloMap,
+      halfKiloDemandMap: halfKiloMap,
+      quarterKiloDemandMap: quarterKiloMap,
+      regularDemandMap: regMap,
+    };
   }, [filteredOrders, catMap]);
 
   // Calculate comparisons for each category
@@ -7702,7 +7818,16 @@ function StockDemandPage() {
         const halfKiloBalance = halfKiloStock - halfKiloDemand;
         const halfKiloDeficit = halfKiloBalance < 0 ? Math.abs(halfKiloBalance) : 0;
 
-        const hasDeficit = kiloDeficit > 0 || halfKiloDeficit > 0;
+        const quarterKiloStock = Number(cat.quarterKiloStock) || 0;
+        const quarterKiloData = quarterKiloDemandMap.get(cat.id);
+        const quarterKiloDemand = quarterKiloData?.total || 0;
+        const quarterKiloOrders = quarterKiloData?.orders || [];
+        const quarterKiloEnabled = Boolean(cat.quarterKiloEnabled) || quarterKiloDemand > 0;
+        const quarterKiloBalance = quarterKiloStock - quarterKiloDemand;
+        const quarterKiloDeficit = quarterKiloBalance < 0 ? Math.abs(quarterKiloBalance) : 0;
+
+        const hasDeficit =
+          kiloDeficit > 0 || halfKiloDeficit > 0 || (quarterKiloEnabled && quarterKiloDeficit > 0);
 
         return {
           category: cat,
@@ -7717,6 +7842,12 @@ function StockDemandPage() {
           halfKiloBalance,
           halfKiloDeficit,
           halfKiloOrders,
+          quarterKiloEnabled,
+          quarterKiloStock,
+          quarterKiloDemand,
+          quarterKiloBalance,
+          quarterKiloDeficit,
+          quarterKiloOrders,
           stock: kiloStock,
           demand: kiloDemand,
           balance: kiloBalance,
@@ -7746,6 +7877,12 @@ function StockDemandPage() {
           halfKiloBalance: 0,
           halfKiloDeficit: 0,
           halfKiloOrders: [] as Array<{ order: Order; quantity: number }>,
+          quarterKiloEnabled: false,
+          quarterKiloStock: 0,
+          quarterKiloDemand: 0,
+          quarterKiloBalance: 0,
+          quarterKiloDeficit: 0,
+          quarterKiloOrders: [] as Array<{ order: Order; quantity: number }>,
           stock,
           demand,
           balance,
@@ -7755,7 +7892,7 @@ function StockDemandPage() {
         };
       }
     });
-  }, [categories, kiloDemandMap, halfKiloDemandMap, regularDemandMap]);
+  }, [categories, kiloDemandMap, halfKiloDemandMap, quarterKiloDemandMap, regularDemandMap]);
 
   // Summary KPI statistics
   const kpis = useMemo(() => {
@@ -7770,7 +7907,8 @@ function StockDemandPage() {
       if (c.isKilo) {
         totalKilosDemanded += c.kiloDemand;
         totalHalfKilosDemanded += c.halfKiloDemand;
-        totalDeficitKilos += c.kiloDeficit + c.halfKiloDeficit * 0.5;
+        totalDeficitKilos +=
+          c.kiloDeficit + c.halfKiloDeficit * 0.5 + (c.quarterKiloEnabled ? c.quarterKiloDeficit * 0.25 : 0);
       } else {
         totalDeficitItems += c.deficit;
       }
@@ -7798,7 +7936,10 @@ function StockDemandPage() {
     });
   }, [comparisonList, filterDeficitsOnly, search]);
 
-  const handleOpenRestock = (category: Category, unit: 'kilo' | 'half_kilo' | 'box' | 'piece') => {
+  const handleOpenRestock = (
+    category: Category,
+    unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece',
+  ) => {
     setRestockTarget({ category, unit });
     setRestockAmount('');
   };
@@ -7823,7 +7964,11 @@ function StockDemandPage() {
     }
 
     const patchData: Record<string, number> =
-      unit === 'half_kilo' ? { halfKiloStockDelta: qtyToAdd } : { stockDelta: qtyToAdd };
+      unit === 'half_kilo'
+        ? { halfKiloStockDelta: qtyToAdd }
+        : unit === 'quarter_kilo'
+          ? { quarterKiloStockDelta: qtyToAdd }
+          : { stockDelta: qtyToAdd };
 
     updateCategory.mutate(
       { categoryId: category.id, data: patchData as any },
@@ -8164,7 +8309,13 @@ function StockDemandPage() {
                     <h2 className="font-display text-xl font-bold">{item.category.name}</h2>
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       {item.isKilo
-                        ? (language === 'ar' ? 'يباع بالكيلو ونصف الكيلو (مخزون مستقل)' : 'Sold in 1 kg and 0.5 kg (Separated Stocks)')
+                        ? item.quarterKiloEnabled
+                          ? (language === 'ar'
+                              ? 'يباع بالكيلو ونصف وربع الكيلو (مخزون مستقل)'
+                              : 'Sold in 1 kg, 0.5 kg and 0.25 kg (Separated Stocks)')
+                          : (language === 'ar'
+                              ? 'يباع بالكيلو ونصف الكيلو (مخزون مستقل)'
+                              : 'Sold in 1 kg and 0.5 kg (Separated Stocks)')
                         : `${getUnitLabel(item.category.unit, language)}`}
                     </p>
                   </div>
@@ -8185,9 +8336,9 @@ function StockDemandPage() {
                 </div>
               </div>
 
-              {/* Sub-panels: Kilo & Half-Kilo */}
+              {/* Sub-panels: Kilo, Half-Kilo, and optional Quarter-Kilo */}
               {item.isKilo ? (
-                <div className="mt-4 grid gap-4 md:grid-cols-2">
+                <div className={`mt-4 grid gap-4 ${item.quarterKiloEnabled ? 'md:grid-cols-3' : 'md:grid-cols-2'}`}>
                   {/* 1 kg Section */}
                   <div className="rounded-2xl border border-primary/20 bg-primary/[0.03] p-4 flex flex-col justify-between">
                     <div>
@@ -8353,6 +8504,91 @@ function StockDemandPage() {
                       )}
                     </div>
                   </div>
+
+                  {item.quarterKiloEnabled && (
+                    /* 0.25 kg Section */
+                    <div className="rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.03] p-4 flex flex-col justify-between">
+                      <div>
+                        <div className="flex items-center justify-between border-b border-border/40 pb-2.5">
+                          <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                            <Package size={14} />
+                            <span>{language === 'ar' ? '0.25 كجم (ربع كيلو)' : '0.25 kg Specifications'}</span>
+                          </span>
+                          <span className="text-xs font-semibold text-muted-foreground">
+                            {money.format(getQuarterKiloPrice(item.category))} / {t('quarterKiloUnit')}
+                          </span>
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-3 gap-2 text-center">
+                          <div className="rounded-xl bg-background/80 p-2.5 border border-border/60">
+                            <span className="text-[10px] font-bold uppercase text-muted-foreground block">
+                              {t('currentStock')}
+                            </span>
+                            <span className="mt-1 font-display text-xl font-bold block">
+                              {item.quarterKiloStock}
+                            </span>
+                          </div>
+                          <div className="rounded-xl bg-background/80 p-2.5 border border-border/60">
+                            <span className="text-[10px] font-bold uppercase text-muted-foreground block">
+                              {t('activeDemand')}
+                            </span>
+                            <span className="mt-1 font-display text-xl font-bold text-emerald-700 dark:text-emerald-400 block">
+                              {item.quarterKiloDemand}
+                            </span>
+                          </div>
+                          <div
+                            className={`rounded-xl p-2.5 border ${
+                              item.quarterKiloBalance < 0
+                                ? 'bg-destructive/15 border-destructive/40 text-destructive'
+                                : 'bg-[hsl(153_28%_48%/0.15)] border-[hsl(153_28%_48%/0.4)] text-[hsl(153_38%_30%)] dark:text-[hsl(153_48%_65%)]'
+                            }`}
+                          >
+                            <span className="text-[10px] font-bold uppercase block opacity-85">
+                              {item.quarterKiloBalance < 0 ? t('deficitShortage') : t('surplusAvailable')}
+                            </span>
+                            <span className="mt-1 font-display text-xl font-bold block">
+                              {item.quarterKiloBalance < 0 ? `-${item.quarterKiloDeficit}` : `+${item.quarterKiloBalance}`}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="mt-4 flex items-center justify-between gap-2 border-t border-border/40 pt-3">
+                        <button
+                          type="button"
+                          data-testid={`button-drilldown-quarter-kilo-${item.category.id}`}
+                          onClick={() =>
+                            setDrillDownTarget({
+                              categoryName: item.category.name,
+                              unit: 'quarter_kilo',
+                              orders: item.quarterKiloOrders,
+                            })
+                          }
+                          disabled={item.quarterKiloOrders.length === 0}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-bold text-foreground hover:bg-muted disabled:opacity-40 shadow-2xs transition-colors"
+                        >
+                          <ClipboardList size={13} className="text-muted-foreground" />
+                          <span>
+                            {language === 'ar'
+                              ? `عرض ${item.quarterKiloOrders.length} طلب`
+                              : `View ${item.quarterKiloOrders.length} orders`}
+                          </span>
+                        </button>
+
+                        {canInventory && (
+                          <button
+                            type="button"
+                            data-testid={`button-quick-restock-quarter-kilo-${item.category.id}`}
+                            onClick={() => handleOpenRestock(item.category, 'quarter_kilo')}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 dark:bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:opacity-90 shadow-2xs transition-opacity"
+                          >
+                            <Plus size={13} />
+                            <span>{t('quickRestock')}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 /* Box / Piece non-kilo section */
@@ -8467,9 +8703,11 @@ function StockDemandPage() {
                   <span className="font-bold text-primary">
                     {restockTarget.unit === 'half_kilo'
                       ? t('halfKiloUnit')
-                      : restockTarget.unit === 'kilo'
-                        ? t('kiloUnit')
-                        : getUnitLabel(restockTarget.unit, language)}
+                      : restockTarget.unit === 'quarter_kilo'
+                        ? t('quarterKiloUnit')
+                        : restockTarget.unit === 'kilo'
+                          ? t('kiloUnit')
+                          : getUnitLabel(restockTarget.unit, language)}
                   </span>
                 </p>
               </div>
@@ -8480,7 +8718,9 @@ function StockDemandPage() {
                   <span className="font-mono font-bold">
                     {restockTarget.unit === 'half_kilo'
                       ? Number(restockTarget.category.halfKiloStock) || 0
-                      : Number(restockTarget.category.stockQuantity) || 0}
+                      : restockTarget.unit === 'quarter_kilo'
+                        ? Number(restockTarget.category.quarterKiloStock) || 0
+                        : Number(restockTarget.category.stockQuantity) || 0}
                   </span>
                 </div>
                 {parseFloat(restockAmount) > 0 && (
@@ -8489,7 +8729,9 @@ function StockDemandPage() {
                     <span className="font-mono">
                       {(restockTarget.unit === 'half_kilo'
                         ? Number(restockTarget.category.halfKiloStock) || 0
-                        : Number(restockTarget.category.stockQuantity) || 0) + parseFloat(restockAmount)}
+                        : restockTarget.unit === 'quarter_kilo'
+                          ? Number(restockTarget.category.quarterKiloStock) || 0
+                          : Number(restockTarget.category.stockQuantity) || 0) + parseFloat(restockAmount)}
                     </span>
                   </div>
                 )}
@@ -8557,9 +8799,11 @@ function StockDemandPage() {
                   <span className="font-bold text-foreground">
                     {drillDownTarget.unit === 'half_kilo'
                       ? t('halfKiloUnit')
-                      : drillDownTarget.unit === 'kilo'
-                        ? t('kiloUnit')
-                        : getUnitLabel(drillDownTarget.unit, language)}
+                      : drillDownTarget.unit === 'quarter_kilo'
+                        ? t('quarterKiloUnit')
+                        : drillDownTarget.unit === 'kilo'
+                          ? t('kiloUnit')
+                          : getUnitLabel(drillDownTarget.unit, language)}
                   </span>
                 </p>
               </div>
@@ -8604,9 +8848,11 @@ function StockDemandPage() {
                         {quantity}{' '}
                         {drillDownTarget.unit === 'half_kilo'
                           ? t('halfKiloUnit')
-                          : drillDownTarget.unit === 'kilo'
-                            ? t('kiloUnit')
-                            : getUnitLabel(drillDownTarget.unit, language)}
+                          : drillDownTarget.unit === 'quarter_kilo'
+                            ? t('quarterKiloUnit')
+                            : drillDownTarget.unit === 'kilo'
+                              ? t('kiloUnit')
+                              : getUnitLabel(drillDownTarget.unit, language)}
                       </span>
                     </div>
                   </div>
@@ -8666,6 +8912,10 @@ function CategoriesPage() {
     halfKiloPrice: '',
     halfKiloStock: '',
     halfKiloThreshold: '5',
+    quarterKiloEnabled: false,
+    quarterKiloPrice: '',
+    quarterKiloStock: '',
+    quarterKiloThreshold: '5',
     imageUrl: '',
   });
 
@@ -8682,6 +8932,10 @@ function CategoriesPage() {
         halfKiloPrice: '',
         halfKiloStock: '',
         halfKiloThreshold: '5',
+        quarterKiloEnabled: false,
+        quarterKiloPrice: '',
+        quarterKiloStock: '',
+        quarterKiloThreshold: '5',
         imageUrl: '',
       });
     } else {
@@ -8694,6 +8948,15 @@ function CategoriesPage() {
         halfKiloPrice: category.halfKiloPrice !== null && category.halfKiloPrice !== undefined ? String(category.halfKiloPrice) : '',
         halfKiloStock: category.halfKiloStock !== undefined ? String(category.halfKiloStock) : '0',
         halfKiloThreshold: category.halfKiloThreshold !== undefined ? String(category.halfKiloThreshold) : '5',
+        quarterKiloEnabled: Boolean(category.quarterKiloEnabled),
+        quarterKiloPrice:
+          category.quarterKiloPrice !== null && category.quarterKiloPrice !== undefined
+            ? String(category.quarterKiloPrice)
+            : '',
+        quarterKiloStock:
+          category.quarterKiloStock !== undefined ? String(category.quarterKiloStock) : '0',
+        quarterKiloThreshold:
+          category.quarterKiloThreshold !== undefined ? String(category.quarterKiloThreshold) : '5',
         imageUrl: category.imageUrl || '',
       });
     }
@@ -8720,6 +8983,11 @@ function CategoriesPage() {
     const halfKiloPrice = isKilo && form.halfKiloPrice.trim() ? parseNonNeg(form.halfKiloPrice, -1) : null;
     const halfKiloStock = isKilo ? parseNonNeg(form.halfKiloStock, 0) : 0;
     const halfKiloThreshold = isKilo ? parseNonNeg(form.halfKiloThreshold, 5) : 5;
+    const quarterKiloEnabled = isKilo && Boolean(form.quarterKiloEnabled);
+    const quarterKiloPrice =
+      quarterKiloEnabled && form.quarterKiloPrice.trim() ? parseNonNeg(form.quarterKiloPrice, -1) : null;
+    const quarterKiloStock = quarterKiloEnabled ? parseNonNeg(form.quarterKiloStock, 0) : 0;
+    const quarterKiloThreshold = quarterKiloEnabled ? parseNonNeg(form.quarterKiloThreshold, 5) : 5;
 
     if (
       pricePerUnit === null ||
@@ -8729,7 +8997,10 @@ function CategoriesPage() {
       lowStockThreshold === null ||
       (halfKiloPrice !== null && halfKiloPrice < 0) ||
       halfKiloStock === null ||
-      halfKiloThreshold === null
+      halfKiloThreshold === null ||
+      (quarterKiloPrice !== null && quarterKiloPrice < 0) ||
+      quarterKiloStock === null ||
+      quarterKiloThreshold === null
     ) {
       setCategoryError(language === 'ar' ? 'يرجى إدخال أسعار وكميات صحيحة (0 أو أكبر)' : 'Please enter valid non-negative numbers');
       return;
@@ -8747,13 +9018,17 @@ function CategoriesPage() {
 
     const data = {
       name: trimmedName,
-      unit: form.unit as 'kilo' | 'half_kilo' | 'box' | 'piece',
+      unit: form.unit as 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece',
       pricePerUnit,
       stockQuantity,
       lowStockThreshold,
       halfKiloPrice,
       halfKiloStock,
       halfKiloThreshold,
+      quarterKiloEnabled,
+      quarterKiloPrice,
+      quarterKiloStock,
+      quarterKiloThreshold,
       imageUrl: trimmedImg ? trimmedImg : editing === 'new' ? undefined : null,
     };
 
@@ -8845,11 +9120,15 @@ function CategoriesPage() {
         <div className="mt-8 grid gap-4 md:grid-cols-2">
           {categories.map((category) => {
             const isKilo = category.unit === 'kilo';
+            const quarterEnabled = isKilo && Boolean(category.quarterKiloEnabled);
             const lowKilo = category.stockQuantity <= (category.lowStockThreshold || 0);
             const halfStock = category.halfKiloStock ?? 0;
             const halfThreshold = category.halfKiloThreshold ?? 5;
             const lowHalf = halfStock <= halfThreshold;
-            const low = isKilo ? (lowKilo || lowHalf) : lowKilo;
+            const quarterStock = category.quarterKiloStock ?? 0;
+            const quarterThreshold = category.quarterKiloThreshold ?? 5;
+            const lowQuarter = quarterEnabled && quarterStock <= quarterThreshold;
+            const low = isKilo ? (lowKilo || lowHalf || lowQuarter) : lowKilo;
 
             return (
               <div key={category.id} data-testid={`card-inventory-${category.id}`} className="rounded-2xl border border-border bg-card p-5">
@@ -8883,7 +9162,7 @@ function CategoriesPage() {
                       </div>
                       <p className="mt-1 text-xs text-muted-foreground">
                         {isKilo
-                          ? `${money.format(category.pricePerUnit)} / ${t('kiloUnit')} · ${money.format(getHalfKiloPrice(category))} / ${t('halfKiloUnit')}`
+                          ? `${money.format(category.pricePerUnit)} / ${t('kiloUnit')} · ${money.format(getHalfKiloPrice(category))} / ${t('halfKiloUnit')}${quarterEnabled ? ` · ${money.format(getQuarterKiloPrice(category))} / ${t('quarterKiloUnit')}` : ''}`
                           : `${money.format(category.pricePerUnit)} / ${getUnitLabel(category.unit, language)}`}
                       </p>
                     </div>
@@ -8894,7 +9173,7 @@ function CategoriesPage() {
                 </div>
 
                 {isKilo ? (
-                  <div className="mt-5 grid grid-cols-2 gap-3 border-t border-border pt-4">
+                  <div className={`mt-5 grid gap-3 border-t border-border pt-4 ${quarterEnabled ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2'}`}>
                     <div className="rounded-xl bg-muted/40 p-3 border border-border/50">
                       <div className="flex items-center justify-between text-xs text-muted-foreground font-semibold">
                         <span>{language === 'ar' ? 'مخزون الكيلو' : '1 kg Stock'}</span>
@@ -8931,6 +9210,27 @@ function CategoriesPage() {
                         {lowHalf ? t('lowStock') : `${t('target')}: ${halfThreshold}`}
                       </p>
                     </div>
+                    {quarterEnabled && (
+                      <div className="rounded-xl bg-muted/40 p-3 border border-border/50">
+                        <div className="flex items-center justify-between text-xs text-muted-foreground font-semibold">
+                          <span>{t('quarterKiloStock')}</span>
+                          <span className="font-mono text-foreground font-bold">
+                            {money.format(getQuarterKiloPrice(category))}
+                          </span>
+                        </div>
+                        <p className="mt-2 font-display text-2xl font-bold">
+                          {quarterStock} <span className="text-xs font-normal text-muted-foreground">{language === 'ar' ? 'ربع كيلو (بالمحل)' : '0.25 kg (physical)'}</span>
+                        </p>
+                        {category.reservedQuarterKiloStock ? (
+                          <p className="mt-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                            {language === 'ar' ? `محجوز: ${category.reservedQuarterKiloStock} · متاح: ${category.availableQuarterKiloStock ?? quarterStock}` : `Reserved: ${category.reservedQuarterKiloStock} · Avail: ${category.availableQuarterKiloStock ?? quarterStock}`}
+                          </p>
+                        ) : null}
+                        <p className={`mt-1 text-[11px] font-bold ${lowQuarter ? 'text-[hsl(3_58%_42%)]' : 'text-muted-foreground'}`}>
+                          {lowQuarter ? t('lowStock') : `${t('target')}: ${quarterThreshold}`}
+                        </p>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="mt-7 flex items-end justify-between">
@@ -9057,6 +9357,10 @@ function CategoryModal({
     halfKiloPrice: string;
     halfKiloStock: string;
     halfKiloThreshold: string;
+    quarterKiloEnabled: boolean;
+    quarterKiloPrice: string;
+    quarterKiloStock: string;
+    quarterKiloThreshold: string;
     imageUrl: string;
   };
   setForm: (form: {
@@ -9068,6 +9372,10 @@ function CategoryModal({
     halfKiloPrice: string;
     halfKiloStock: string;
     halfKiloThreshold: string;
+    quarterKiloEnabled: boolean;
+    quarterKiloPrice: string;
+    quarterKiloStock: string;
+    quarterKiloThreshold: string;
     imageUrl: string;
   }) => void;
   onClose: () => void;
@@ -9079,7 +9387,8 @@ function CategoryModal({
   const [isProcessing, setIsProcessing] = useState(false);
   const [uploadError, setUploadError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const update = (key: keyof typeof form, value: string) => setForm({ ...form, [key]: value });
+  const update = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) =>
+    setForm({ ...form, [key]: value });
   const previewImage = form.imageUrl || getCategoryFallbackImage(form.name);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -9306,6 +9615,68 @@ function CategoryModal({
                   </label>
                 </div>
               </div>
+
+              {/* Optional Quarter-kilo section */}
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 space-y-3">
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <div>
+                    <p className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                      {t('enableQuarterKilo')}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      {t('quarterKiloPriceHint')}
+                    </p>
+                  </div>
+                  <input
+                    data-testid="checkbox-category-quarter-enabled"
+                    type="checkbox"
+                    checked={form.quarterKiloEnabled}
+                    onChange={(e) => update('quarterKiloEnabled', e.target.checked)}
+                    className="size-4 rounded border-border accent-primary cursor-pointer"
+                  />
+                </label>
+
+                {form.quarterKiloEnabled && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 border-t border-emerald-500/20">
+                    <label className="block text-xs font-bold">
+                      {t('quarterKiloPrice')}
+                      <input
+                        data-testid="input-category-quarter-price"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder={form.price ? String(Number((Number(form.price) / 4).toFixed(2))) : ''}
+                        value={form.quarterKiloPrice}
+                        onChange={(e) => update('quarterKiloPrice', e.target.value)}
+                        className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-xs font-normal outline-none focus:border-primary"
+                      />
+                    </label>
+                    <label className="block text-xs font-bold">
+                      {t('quarterKiloStock')}
+                      <input
+                        data-testid="input-category-quarter-stock"
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={form.quarterKiloStock}
+                        onChange={(e) => update('quarterKiloStock', e.target.value)}
+                        className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-xs font-normal outline-none focus:border-primary"
+                      />
+                    </label>
+                    <label className="block text-xs font-bold">
+                      {t('quarterKiloThreshold')}
+                      <input
+                        data-testid="input-category-quarter-threshold"
+                        type="number"
+                        min="0"
+                        value={form.quarterKiloThreshold}
+                        onChange={(e) => update('quarterKiloThreshold', e.target.value)}
+                        className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-xs font-normal outline-none focus:border-primary"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -9449,6 +9820,7 @@ function AnalyticsPage() {
       language === 'ar' ? 'الوحدة' : 'Unit',
       language === 'ar' ? 'عبوات 1 كجم' : '1 kg Units',
       language === 'ar' ? 'عبوات 0.5 كجم' : '0.5 kg Units',
+      language === 'ar' ? 'عبوات 0.25 كجم' : '0.25 kg Units',
       language === 'ar' ? 'إجمالي الوزن (كجم)' : 'Total Weight (kg)',
       language === 'ar' ? 'العلب' : 'Boxes',
       language === 'ar' ? 'القطع' : 'Pieces',
@@ -9462,6 +9834,7 @@ function AnalyticsPage() {
       sanitizeCsvCell(item.unit || ''),
       item.kilosSold ?? 0,
       item.halfKilosSold ?? 0,
+      item.quarterKilosSold ?? 0,
       item.totalWeightKg ?? 0,
       item.boxesSold ?? 0,
       item.piecesSold ?? 0,
@@ -9484,6 +9857,7 @@ function AnalyticsPage() {
 
   const getUnitBadge = (unit?: string) => {
     if (unit === 'half_kilo') return language === 'ar' ? '½ كجم' : '0.5 kg';
+    if (unit === 'quarter_kilo') return language === 'ar' ? '¼ كجم' : '0.25 kg';
     if (unit === 'kilo') return language === 'ar' ? 'كجم' : '1 kg';
     if (unit === 'box') return language === 'ar' ? 'علبة' : 'Box';
     if (unit === 'piece') return language === 'ar' ? 'قطعة' : 'Pc';
@@ -9817,6 +10191,11 @@ function AnalyticsPage() {
                                     {(item.halfKilosSold ?? 0) > 0 && (
                                       <span className="rounded bg-muted px-1.5 py-0.5 font-mono">
                                         {item.halfKilosSold} × {language === 'ar' ? '½ كجم' : '0.5kg'}
+                                      </span>
+                                    )}
+                                    {(item.quarterKilosSold ?? 0) > 0 && (
+                                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono">
+                                        {item.quarterKilosSold} × {language === 'ar' ? '¼ كجم' : '0.25kg'}
                                       </span>
                                     )}
                                   </div>

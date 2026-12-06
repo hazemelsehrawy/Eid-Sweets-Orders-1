@@ -179,8 +179,8 @@ let nextFallbackOrderId = 0;
 export async function getActiveReservations(
   dbExecutor?: any,
   filterCategoryIds?: number[],
-): Promise<Map<number, { regular: number; halfKilo: number }>> {
-  const result = new Map<number, { regular: number; halfKilo: number }>();
+): Promise<Map<number, { regular: number; halfKilo: number; quarterKilo: number }>> {
+  const result = new Map<number, { regular: number; halfKilo: number; quarterKilo: number }>();
 
   if (dbExecutor || process.env.DATABASE_URL) {
     try {
@@ -202,10 +202,12 @@ export async function getActiveReservations(
         .groupBy(orderItemsTable.categoryId, orderItemsTable.unit);
 
       for (const row of activeRows) {
-        const current = result.get(row.categoryId) || { regular: 0, halfKilo: 0 };
+        const current = result.get(row.categoryId) || { regular: 0, halfKilo: 0, quarterKilo: 0 };
         const qty = numberValue(row.totalQty);
         if (row.unit === "half_kilo") {
           current.halfKilo = Number((current.halfKilo + qty).toFixed(2));
+        } else if (row.unit === "quarter_kilo") {
+          current.quarterKilo = Number((current.quarterKilo + qty).toFixed(2));
         } else {
           current.regular = Number((current.regular + qty).toFixed(2));
         }
@@ -227,10 +229,12 @@ export async function getActiveReservations(
         if (filterCategoryIds && filterCategoryIds.length > 0 && !filterCategoryIds.includes(item.categoryId)) {
           continue;
         }
-        const current = result.get(item.categoryId) || { regular: 0, halfKilo: 0 };
+        const current = result.get(item.categoryId) || { regular: 0, halfKilo: 0, quarterKilo: 0 };
         const qty = numberValue(item.quantity);
         if (item.unit === "half_kilo") {
           current.halfKilo = Number((current.halfKilo + qty).toFixed(2));
+        } else if (item.unit === "quarter_kilo") {
+          current.quarterKilo = Number((current.quarterKilo + qty).toFixed(2));
         } else {
           current.regular = Number((current.regular + qty).toFixed(2));
         }

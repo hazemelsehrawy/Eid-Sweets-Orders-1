@@ -15,6 +15,7 @@ const unitLabels: Record<string, string> = {
   box: 'علبة',
   kilo: 'كيلو',
   half_kilo: 'نصف كيلو',
+  quarter_kilo: 'ربع كيلو',
   piece: 'قطعة',
 };
 

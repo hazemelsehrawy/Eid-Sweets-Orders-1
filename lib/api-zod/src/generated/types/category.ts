@@ -17,10 +17,16 @@ export interface Category {
   halfKiloPrice?: number | null;
   halfKiloStock?: number;
   halfKiloThreshold?: number;
+  quarterKiloEnabled?: boolean;
+  quarterKiloPrice?: number | null;
+  quarterKiloStock?: number;
+  quarterKiloThreshold?: number;
   availableStock?: number;
   availableHalfKiloStock?: number;
+  availableQuarterKiloStock?: number;
   reservedStock?: number;
   reservedHalfKiloStock?: number;
+  reservedQuarterKiloStock?: number;
   imageUrl?: string | null;
   isActive?: boolean;
 }

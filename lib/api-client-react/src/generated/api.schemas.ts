@@ -15,6 +15,7 @@ export type CategoryUnit = typeof CategoryUnit[keyof typeof CategoryUnit];
 export const CategoryUnit = {
   kilo: 'kilo',
   half_kilo: 'half_kilo',
+  quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
 } as const;
@@ -29,10 +30,16 @@ export interface Category {
   halfKiloPrice?: number | null;
   halfKiloStock?: number;
   halfKiloThreshold?: number;
+  quarterKiloEnabled?: boolean;
+  quarterKiloPrice?: number | null;
+  quarterKiloStock?: number;
+  quarterKiloThreshold?: number;
   availableStock?: number;
   availableHalfKiloStock?: number;
+  availableQuarterKiloStock?: number;
   reservedStock?: number;
   reservedHalfKiloStock?: number;
+  reservedQuarterKiloStock?: number;
   imageUrl?: string | null;
   isActive?: boolean;
 }
@@ -43,6 +50,7 @@ export type CategoryInputUnit = typeof CategoryInputUnit[keyof typeof CategoryIn
 export const CategoryInputUnit = {
   kilo: 'kilo',
   half_kilo: 'half_kilo',
+  quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
 } as const;
@@ -63,6 +71,10 @@ export interface CategoryInput {
   halfKiloPrice?: number | null;
   halfKiloStock?: number;
   halfKiloThreshold?: number;
+  quarterKiloEnabled?: boolean;
+  quarterKiloPrice?: number | null;
+  quarterKiloStock?: number;
+  quarterKiloThreshold?: number;
   imageUrl?: string | null;
 }
 
@@ -72,6 +84,7 @@ export type CategoryUpdateUnit = typeof CategoryUpdateUnit[keyof typeof Category
 export const CategoryUpdateUnit = {
   kilo: 'kilo',
   half_kilo: 'half_kilo',
+  quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
 } as const;
@@ -92,6 +105,11 @@ export interface CategoryUpdate {
   halfKiloPrice?: number | null;
   halfKiloStock?: number;
   halfKiloThreshold?: number;
+  quarterKiloEnabled?: boolean;
+  quarterKiloPrice?: number | null;
+  quarterKiloStock?: number;
+  quarterKiloThreshold?: number;
+  quarterKiloStockDelta?: number;
   imageUrl?: string | null;
   isActive?: boolean;
 }
@@ -114,6 +132,7 @@ export type OrderItemUnit = typeof OrderItemUnit[keyof typeof OrderItemUnit];
 export const OrderItemUnit = {
   kilo: 'kilo',
   half_kilo: 'half_kilo',
+  quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
 } as const;
@@ -127,6 +146,14 @@ export interface OrderItem {
   subtotal: number;
 }
 
+export type OrderDeliveryMethod = typeof OrderDeliveryMethod[keyof typeof OrderDeliveryMethod];
+
+
+export const OrderDeliveryMethod = {
+  pickup: 'pickup',
+  delivery: 'delivery',
+} as const;
+
 export type OrderCreatedBy = typeof OrderCreatedBy[keyof typeof OrderCreatedBy];
 
 
@@ -135,8 +162,6 @@ export const OrderCreatedBy = {
   admin: 'admin',
 } as const;
 
-export type DeliveryMethod = 'pickup' | 'delivery';
-
 export interface Order {
   id: number;
   orderNumber: string;
@@ -144,7 +169,7 @@ export interface Order {
   phoneNumber: string;
   pickupDate: string;
   pickupTime: string;
-  deliveryMethod?: DeliveryMethod;
+  deliveryMethod?: OrderDeliveryMethod;
   /** @nullable */
   deliveryAddress?: string | null;
   status: OrderStatus;
@@ -159,6 +184,14 @@ export interface Order {
   createdAt: string;
   items: OrderItem[];
 }
+
+export type OrderInputDeliveryMethod = typeof OrderInputDeliveryMethod[keyof typeof OrderInputDeliveryMethod];
+
+
+export const OrderInputDeliveryMethod = {
+  pickup: 'pickup',
+  delivery: 'delivery',
+} as const;
 
 export type OrderInputCreatedBy = typeof OrderInputCreatedBy[keyof typeof OrderInputCreatedBy];
 
@@ -194,6 +227,7 @@ export type OrderItemInputUnit = typeof OrderItemInputUnit[keyof typeof OrderIte
 export const OrderItemInputUnit = {
   kilo: 'kilo',
   half_kilo: 'half_kilo',
+  quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
 } as const;
@@ -222,8 +256,11 @@ export interface OrderInput {
      * @maxLength 32
      */
   pickupTime: string;
-  deliveryMethod?: DeliveryMethod;
-  /** @nullable */
+  deliveryMethod?: OrderInputDeliveryMethod;
+  /**
+     * @maxLength 300
+     * @nullable
+     */
   deliveryAddress?: string | null;
   notes?: string;
   depositAmount?: number;
@@ -239,6 +276,14 @@ export interface OrderInput {
   items: OrderItemInput[];
 }
 
+export type OrderUpdateDeliveryMethod = typeof OrderUpdateDeliveryMethod[keyof typeof OrderUpdateDeliveryMethod];
+
+
+export const OrderUpdateDeliveryMethod = {
+  pickup: 'pickup',
+  delivery: 'delivery',
+} as const;
+
 export interface OrderUpdate {
   /**
      * @minLength 2
@@ -253,8 +298,11 @@ export interface OrderUpdate {
   pickupDate?: string;
   /** @maxLength 32 */
   pickupTime?: string;
-  deliveryMethod?: DeliveryMethod;
-  /** @nullable */
+  deliveryMethod?: OrderUpdateDeliveryMethod;
+  /**
+     * @maxLength 300
+     * @nullable
+     */
   deliveryAddress?: string | null;
   notes?: string;
   depositAmount?: number;
@@ -302,6 +350,7 @@ export interface CategoryTotal {
   totalWeightKg?: number;
   kilosSold?: number;
   halfKilosSold?: number;
+  quarterKilosSold?: number;
   boxesSold?: number;
   piecesSold?: number;
   ordersCount?: number;
@@ -429,7 +478,6 @@ status?: OrderStatus;
 date?: string;
 search?: string;
 timeframe?: ListOrdersTimeframe;
-deliveryMethod?: DeliveryMethod;
 };
 
 export type ListOrdersTimeframe = typeof ListOrdersTimeframe[keyof typeof ListOrdersTimeframe];

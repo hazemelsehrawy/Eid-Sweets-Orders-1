@@ -12,6 +12,7 @@ export type OrderItemInputUnit = typeof OrderItemInputUnit[keyof typeof OrderIte
 export const OrderItemInputUnit = {
   kilo: 'kilo',
   half_kilo: 'half_kilo',
+  quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
 } as const;

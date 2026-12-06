@@ -1,7 +1,7 @@
-export type CartUnit = 'kilo' | 'half_kilo' | 'box' | 'piece';
+export type CartUnit = 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
 
-const CART_KEY_PATTERN = /^(\d+):(kilo|half_kilo|box|piece)$/;
-const VALID_CART_UNITS = new Set<CartUnit>(['kilo', 'half_kilo', 'box', 'piece']);
+const CART_KEY_PATTERN = /^(\d+):(kilo|half_kilo|quarter_kilo|box|piece)$/;
+const VALID_CART_UNITS = new Set<CartUnit>(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']);
 
 /**
  * Normalizes Arabic-Indic (٠-٩) and Persian (۰-۹) digits to ASCII 0-9.
@@ -59,4 +59,18 @@ export function getHalfKiloPrice(cat: {
     return cat.halfKiloPrice;
   }
   return Number((cat.pricePerUnit / 2).toFixed(2));
+}
+
+/**
+ * Computes the quarter-kilo price matching backend FIN-03 2-decimal precision
+ * so storefront, POS, and receipt totals never diverge.
+ */
+export function getQuarterKiloPrice(cat: {
+  pricePerUnit: number;
+  quarterKiloPrice?: number | null;
+}): number {
+  if (cat.quarterKiloPrice && cat.quarterKiloPrice > 0) {
+    return cat.quarterKiloPrice;
+  }
+  return Number((cat.pricePerUnit / 4).toFixed(2));
 }

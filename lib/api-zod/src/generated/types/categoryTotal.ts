@@ -16,6 +16,7 @@ export interface CategoryTotal {
   totalWeightKg?: number;
   kilosSold?: number;
   halfKilosSold?: number;
+  quarterKilosSold?: number;
   boxesSold?: number;
   piecesSold?: number;
   ordersCount?: number;

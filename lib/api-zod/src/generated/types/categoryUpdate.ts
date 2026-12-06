@@ -23,6 +23,11 @@ export interface CategoryUpdate {
   halfKiloPrice?: number | null;
   halfKiloStock?: number;
   halfKiloThreshold?: number;
+  quarterKiloEnabled?: boolean;
+  quarterKiloPrice?: number | null;
+  quarterKiloStock?: number;
+  quarterKiloThreshold?: number;
+  quarterKiloStockDelta?: number;
   imageUrl?: string | null;
   isActive?: boolean;
 }

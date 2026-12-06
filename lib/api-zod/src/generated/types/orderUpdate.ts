@@ -6,6 +6,7 @@
  * OpenAPI spec version: 0.1.0
  */
 import type { OrderStatus } from './orderStatus';
+import type { OrderUpdateDeliveryMethod } from './orderUpdateDeliveryMethod';
 
 export interface OrderUpdate {
   /**
@@ -21,6 +22,12 @@ export interface OrderUpdate {
   pickupDate?: Date;
   /** @maxLength 32 */
   pickupTime?: string;
+  deliveryMethod?: OrderUpdateDeliveryMethod;
+  /**
+     * @maxLength 300
+     * @nullable
+     */
+  deliveryAddress?: string | null;
   notes?: string;
   depositAmount?: number;
   remainingBalance?: number;

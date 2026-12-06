@@ -12,6 +12,7 @@ export type CategoryUpdateUnit = typeof CategoryUpdateUnit[keyof typeof Category
 export const CategoryUpdateUnit = {
   kilo: 'kilo',
   half_kilo: 'half_kilo',
+  quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
 } as const;

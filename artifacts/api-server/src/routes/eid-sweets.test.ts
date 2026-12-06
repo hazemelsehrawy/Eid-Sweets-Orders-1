@@ -198,19 +198,23 @@ describe("Kilo & Half-Kilo Unit Pricing and Stock Segregation", () => {
     expect(computeItemUnitPrice(250, null, "kilo")).toBe(250);
   });
 
-  it("should strictly segregate stock demands for kilo vs half_kilo", () => {
+  it("should strictly segregate stock demands for kilo, half_kilo, and quarter_kilo", () => {
     const items = [
       { categoryId: 1, unit: "kilo", quantity: 2 },
       { categoryId: 1, unit: "half_kilo", quantity: 3 },
+      { categoryId: 1, unit: "quarter_kilo", quantity: 4 },
       { categoryId: 2, unit: "kilo", quantity: 1 },
     ];
 
     const regularDemands = new Map<number, number>();
     const halfKiloDemands = new Map<number, number>();
+    const quarterKiloDemands = new Map<number, number>();
 
     for (const it of items) {
       if (it.unit === "half_kilo") {
         halfKiloDemands.set(it.categoryId, (halfKiloDemands.get(it.categoryId) ?? 0) + it.quantity);
+      } else if (it.unit === "quarter_kilo") {
+        quarterKiloDemands.set(it.categoryId, (quarterKiloDemands.get(it.categoryId) ?? 0) + it.quantity);
       } else {
         regularDemands.set(it.categoryId, (regularDemands.get(it.categoryId) ?? 0) + it.quantity);
       }
@@ -218,8 +222,22 @@ describe("Kilo & Half-Kilo Unit Pricing and Stock Segregation", () => {
 
     expect(regularDemands.get(1)).toBe(2);
     expect(halfKiloDemands.get(1)).toBe(3);
+    expect(quarterKiloDemands.get(1)).toBe(4);
     expect(regularDemands.get(2)).toBe(1);
     expect(halfKiloDemands.get(2)).toBeUndefined();
+    expect(quarterKiloDemands.get(2)).toBeUndefined();
+  });
+
+  it("should compute quarter_kilo price using explicit price or 2-decimal 1/4 fallback", () => {
+    const computeQuarterPrice = (pricePerUnit: number, quarterKiloPrice: number | null | undefined) =>
+      quarterKiloPrice !== null && quarterKiloPrice !== undefined && Number(quarterKiloPrice) > 0
+        ? Number(quarterKiloPrice)
+        : Number((pricePerUnit / 4).toFixed(2));
+
+    expect(computeQuarterPrice(300, 85)).toBe(85);
+    expect(computeQuarterPrice(240, null)).toBe(60);
+    expect(computeQuarterPrice(250, undefined)).toBe(62.5);
+    expect(computeQuarterPrice(275, 0)).toBe(68.75);
   });
 
   it("should correctly calculate deficit and surplus balances", () => {

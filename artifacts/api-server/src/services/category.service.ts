@@ -33,14 +33,17 @@ export function getDefaultSweetImage(name: string): string {
 
 export const toCategory = (
   row: typeof categoriesTable.$inferSelect,
-  reservation?: { regular: number; halfKilo: number },
+  reservation?: { regular: number; halfKilo: number; quarterKilo?: number },
 ) => {
   const stockQuantity = numberValue(row.stockQuantity);
   const halfKiloStock = numberValue(row.halfKiloStock);
+  const quarterKiloStock = numberValue(row.quarterKiloStock);
   const reservedStock = reservation?.regular ?? 0;
   const reservedHalfKiloStock = reservation?.halfKilo ?? 0;
+  const reservedQuarterKiloStock = reservation?.quarterKilo ?? 0;
   const availableStock = Math.max(0, Number((stockQuantity - reservedStock).toFixed(2)));
   const availableHalfKiloStock = Math.max(0, Number((halfKiloStock - reservedHalfKiloStock).toFixed(2)));
+  const availableQuarterKiloStock = Math.max(0, Number((quarterKiloStock - reservedQuarterKiloStock).toFixed(2)));
 
   return {
     id: row.id,
@@ -53,10 +56,17 @@ export const toCategory = (
       row.halfKiloPrice !== null && row.halfKiloPrice !== undefined ? numberValue(row.halfKiloPrice) : null,
     halfKiloStock,
     halfKiloThreshold: numberValue(row.halfKiloThreshold),
+    quarterKiloEnabled: Boolean(row.quarterKiloEnabled),
+    quarterKiloPrice:
+      row.quarterKiloPrice !== null && row.quarterKiloPrice !== undefined ? numberValue(row.quarterKiloPrice) : null,
+    quarterKiloStock,
+    quarterKiloThreshold: numberValue(row.quarterKiloThreshold),
     availableStock,
     availableHalfKiloStock,
+    availableQuarterKiloStock,
     reservedStock,
     reservedHalfKiloStock,
+    reservedQuarterKiloStock,
     imageUrl: row.imageUrl || getDefaultSweetImage(row.name),
     isActive: row.isActive,
   };
@@ -65,17 +75,23 @@ export const toCategory = (
 export interface FallbackCategory {
   id: number;
   name: string;
-  unit: "kilo" | "half_kilo" | "box" | "piece";
+  unit: "kilo" | "half_kilo" | "quarter_kilo" | "box" | "piece";
   pricePerUnit: number;
   stockQuantity: number;
   lowStockThreshold: number;
   halfKiloPrice: number | null;
   halfKiloStock: number;
   halfKiloThreshold: number;
+  quarterKiloEnabled: boolean;
+  quarterKiloPrice: number | null;
+  quarterKiloStock: number;
+  quarterKiloThreshold: number;
   availableStock?: number;
   availableHalfKiloStock?: number;
+  availableQuarterKiloStock?: number;
   reservedStock?: number;
   reservedHalfKiloStock?: number;
+  reservedQuarterKiloStock?: number;
   imageUrl: string | null;
   isActive: boolean;
 }
@@ -91,6 +107,10 @@ export const fallbackCategories: FallbackCategory[] = [
     halfKiloPrice: 125,
     halfKiloStock: 25,
     halfKiloThreshold: 6,
+    quarterKiloEnabled: false,
+    quarterKiloPrice: null,
+    quarterKiloStock: 0,
+    quarterKiloThreshold: 5,
     imageUrl: "https://images.unsplash.com/photo-1599785209707-a456fc1337bb?auto=format&fit=crop&w=800&q=80",
     isActive: true,
   },
@@ -104,6 +124,10 @@ export const fallbackCategories: FallbackCategory[] = [
     halfKiloPrice: 145,
     halfKiloStock: 15,
     halfKiloThreshold: 5,
+    quarterKiloEnabled: false,
+    quarterKiloPrice: null,
+    quarterKiloStock: 0,
+    quarterKiloThreshold: 5,
     imageUrl: "https://images.unsplash.com/photo-1509440159596-0249088772ff?auto=format&fit=crop&w=800&q=80",
     isActive: true,
   },
@@ -117,6 +141,10 @@ export const fallbackCategories: FallbackCategory[] = [
     halfKiloPrice: null,
     halfKiloStock: 0,
     halfKiloThreshold: 5,
+    quarterKiloEnabled: false,
+    quarterKiloPrice: null,
+    quarterKiloStock: 0,
+    quarterKiloThreshold: 5,
     imageUrl: "https://images.unsplash.com/photo-1558961363-fa8fdf82db35?auto=format&fit=crop&w=800&q=80",
     isActive: true,
   },
@@ -130,6 +158,10 @@ export const fallbackCategories: FallbackCategory[] = [
     halfKiloPrice: 90,
     halfKiloStock: 20,
     halfKiloThreshold: 5,
+    quarterKiloEnabled: false,
+    quarterKiloPrice: null,
+    quarterKiloStock: 0,
+    quarterKiloThreshold: 5,
     imageUrl: "https://images.unsplash.com/photo-1548365328-8c6db3220e4c?auto=format&fit=crop&w=800&q=80",
     isActive: true,
   },
@@ -143,6 +175,10 @@ export const fallbackCategories: FallbackCategory[] = [
     halfKiloPrice: 135,
     halfKiloStock: 16,
     halfKiloThreshold: 4,
+    quarterKiloEnabled: false,
+    quarterKiloPrice: null,
+    quarterKiloStock: 0,
+    quarterKiloThreshold: 5,
     imageUrl: "https://images.unsplash.com/photo-1578985545062-69928b1d9587?auto=format&fit=crop&w=800&q=80",
     isActive: true,
   },
@@ -156,6 +192,10 @@ export const fallbackCategories: FallbackCategory[] = [
     halfKiloPrice: null,
     halfKiloStock: 0,
     halfKiloThreshold: 5,
+    quarterKiloEnabled: false,
+    quarterKiloPrice: null,
+    quarterKiloStock: 0,
+    quarterKiloThreshold: 5,
     imageUrl: "https://images.unsplash.com/photo-1499636136210-6f4ee915583e?auto=format&fit=crop&w=800&q=80",
     isActive: true,
   },
@@ -182,6 +222,10 @@ export async function ensureSeedCategories() {
           halfKiloPrice: c.halfKiloPrice !== null ? String(c.halfKiloPrice) : null,
           halfKiloStock: String(c.halfKiloStock),
           halfKiloThreshold: String(c.halfKiloThreshold),
+          quarterKiloEnabled: c.quarterKiloEnabled,
+          quarterKiloPrice: c.quarterKiloPrice !== null ? String(c.quarterKiloPrice) : null,
+          quarterKiloStock: String(c.quarterKiloStock),
+          quarterKiloThreshold: String(c.quarterKiloThreshold),
           imageUrl: c.imageUrl,
           isActive: c.isActive,
         })),

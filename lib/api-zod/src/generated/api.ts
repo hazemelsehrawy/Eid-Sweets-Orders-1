@@ -23,17 +23,23 @@ export const HealthCheckResponse = zod.object({
 export const ListCategoriesResponseItem = zod.object({
   "id": zod.number().int(),
   "name": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "pricePerUnit": zod.number(),
   "stockQuantity": zod.number(),
   "lowStockThreshold": zod.number().optional(),
   "halfKiloPrice": zod.number().nullish(),
   "halfKiloStock": zod.number().optional(),
   "halfKiloThreshold": zod.number().optional(),
+  "quarterKiloEnabled": zod.boolean().optional(),
+  "quarterKiloPrice": zod.number().nullish(),
+  "quarterKiloStock": zod.number().optional(),
+  "quarterKiloThreshold": zod.number().optional(),
   "availableStock": zod.number().optional(),
   "availableHalfKiloStock": zod.number().optional(),
+  "availableQuarterKiloStock": zod.number().optional(),
   "reservedStock": zod.number().optional(),
   "reservedHalfKiloStock": zod.number().optional(),
+  "reservedQuarterKiloStock": zod.number().optional(),
   "imageUrl": zod.string().nullish(),
   "isActive": zod.boolean().optional()
 })
@@ -56,30 +62,40 @@ export const createCategoryBodyLowStockThresholdMin = 0;
 
 export const CreateCategoryBody = zod.object({
   "name": zod.string().min(1).max(createCategoryBodyNameMax),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "pricePerUnit": zod.number().min(createCategoryBodyPricePerUnitMin),
   "stockQuantity": zod.number().min(createCategoryBodyStockQuantityMin),
   "lowStockThreshold": zod.number().min(createCategoryBodyLowStockThresholdMin).default(createCategoryBodyLowStockThresholdDefault),
   "halfKiloPrice": zod.number().nullish(),
   "halfKiloStock": zod.number().optional(),
   "halfKiloThreshold": zod.number().optional(),
+  "quarterKiloEnabled": zod.boolean().optional(),
+  "quarterKiloPrice": zod.number().nullish(),
+  "quarterKiloStock": zod.number().optional(),
+  "quarterKiloThreshold": zod.number().optional(),
   "imageUrl": zod.string().nullish()
 })
 
 export const CreateCategoryResponse = zod.object({
   "id": zod.number().int(),
   "name": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "pricePerUnit": zod.number(),
   "stockQuantity": zod.number(),
   "lowStockThreshold": zod.number().optional(),
   "halfKiloPrice": zod.number().nullish(),
   "halfKiloStock": zod.number().optional(),
   "halfKiloThreshold": zod.number().optional(),
+  "quarterKiloEnabled": zod.boolean().optional(),
+  "quarterKiloPrice": zod.number().nullish(),
+  "quarterKiloStock": zod.number().optional(),
+  "quarterKiloThreshold": zod.number().optional(),
   "availableStock": zod.number().optional(),
   "availableHalfKiloStock": zod.number().optional(),
+  "availableQuarterKiloStock": zod.number().optional(),
   "reservedStock": zod.number().optional(),
   "reservedHalfKiloStock": zod.number().optional(),
+  "reservedQuarterKiloStock": zod.number().optional(),
   "imageUrl": zod.string().nullish(),
   "isActive": zod.boolean().optional()
 })
@@ -104,13 +120,18 @@ export const updateCategoryBodyLowStockThresholdMin = 0;
 
 export const UpdateCategoryBody = zod.object({
   "name": zod.string().min(1).max(updateCategoryBodyNameMax).optional(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']).optional(),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']).optional(),
   "pricePerUnit": zod.number().min(updateCategoryBodyPricePerUnitMin).optional(),
   "stockQuantity": zod.number().min(updateCategoryBodyStockQuantityMin).optional(),
   "lowStockThreshold": zod.number().min(updateCategoryBodyLowStockThresholdMin).optional(),
   "halfKiloPrice": zod.number().nullish(),
   "halfKiloStock": zod.number().optional(),
   "halfKiloThreshold": zod.number().optional(),
+  "quarterKiloEnabled": zod.boolean().optional(),
+  "quarterKiloPrice": zod.number().nullish(),
+  "quarterKiloStock": zod.number().optional(),
+  "quarterKiloThreshold": zod.number().optional(),
+  "quarterKiloStockDelta": zod.number().optional(),
   "imageUrl": zod.string().nullish(),
   "isActive": zod.boolean().optional()
 })
@@ -118,17 +139,23 @@ export const UpdateCategoryBody = zod.object({
 export const UpdateCategoryResponse = zod.object({
   "id": zod.number().int(),
   "name": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "pricePerUnit": zod.number(),
   "stockQuantity": zod.number(),
   "lowStockThreshold": zod.number().optional(),
   "halfKiloPrice": zod.number().nullish(),
   "halfKiloStock": zod.number().optional(),
   "halfKiloThreshold": zod.number().optional(),
+  "quarterKiloEnabled": zod.boolean().optional(),
+  "quarterKiloPrice": zod.number().nullish(),
+  "quarterKiloStock": zod.number().optional(),
+  "quarterKiloThreshold": zod.number().optional(),
   "availableStock": zod.number().optional(),
   "availableHalfKiloStock": zod.number().optional(),
+  "availableQuarterKiloStock": zod.number().optional(),
   "reservedStock": zod.number().optional(),
   "reservedHalfKiloStock": zod.number().optional(),
+  "reservedQuarterKiloStock": zod.number().optional(),
   "imageUrl": zod.string().nullish(),
   "isActive": zod.boolean().optional()
 })
@@ -154,6 +181,8 @@ export const ListOrdersQueryParams = zod.object({
   "timeframe": zod.enum(['all', 'today', 'week', 'month', 'upcoming', 'past', 'custom']).optional()
 })
 
+export const listOrdersResponseDeliveryMethodDefault = `pickup`;
+
 export const ListOrdersResponseItem = zod.object({
   "id": zod.number().int(),
   "orderNumber": zod.string(),
@@ -161,8 +190,8 @@ export const ListOrdersResponseItem = zod.object({
   "phoneNumber": zod.string(),
   "pickupDate": zod.coerce.date(),
   "pickupTime": zod.string(),
-  "deliveryMethod": zod.enum(['pickup', 'delivery']).default('pickup'),
-  "deliveryAddress": zod.string().nullable().optional(),
+  "deliveryMethod": zod.enum(['pickup', 'delivery']).default(listOrdersResponseDeliveryMethodDefault),
+  "deliveryAddress": zod.string().nullish(),
   "status": zod.enum(['pending', 'accepted', 'rejected', 'preparing', 'ready', 'delivered']),
   "notes": zod.string().nullable(),
   "totalPrice": zod.number(),
@@ -176,7 +205,7 @@ export const ListOrdersResponseItem = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -195,6 +224,9 @@ export const createOrderBodyPhoneNumberMax = 32;
 
 export const createOrderBodyPickupTimeMax = 32;
 
+export const createOrderBodyDeliveryMethodDefault = `pickup`;
+export const createOrderBodyDeliveryAddressMax = 300;
+
 export const createOrderBodyCreatedByDefault = `guest`;
 export const createOrderBodyOrderTypeDefault = `web`;
 export const createOrderBodyItemsItemQuantityMin = 0.25;
@@ -208,8 +240,8 @@ export const CreateOrderBody = zod.object({
   "phoneNumber": zod.string().min(createOrderBodyPhoneNumberMin).max(createOrderBodyPhoneNumberMax),
   "pickupDate": zod.coerce.date(),
   "pickupTime": zod.string().min(1).max(createOrderBodyPickupTimeMax),
-  "deliveryMethod": zod.enum(['pickup', 'delivery']).default('pickup'),
-  "deliveryAddress": zod.string().max(300).nullable().optional(),
+  "deliveryMethod": zod.enum(['pickup', 'delivery']).default(createOrderBodyDeliveryMethodDefault),
+  "deliveryAddress": zod.string().max(createOrderBodyDeliveryAddressMax).nullish(),
   "notes": zod.string().optional(),
   "depositAmount": zod.number().optional(),
   "paymentMethod": zod.string().optional(),
@@ -220,9 +252,11 @@ export const CreateOrderBody = zod.object({
   "items": zod.array(zod.object({
   "categoryId": zod.number().int(),
   "quantity": zod.number().min(createOrderBodyItemsItemQuantityMin),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']).optional()
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']).optional()
 })).min(1).max(createOrderBodyItemsMax)
 })
+
+export const createOrderResponseDeliveryMethodDefault = `pickup`;
 
 export const CreateOrderResponse = zod.object({
   "id": zod.number().int(),
@@ -231,8 +265,8 @@ export const CreateOrderResponse = zod.object({
   "phoneNumber": zod.string(),
   "pickupDate": zod.coerce.date(),
   "pickupTime": zod.string(),
-  "deliveryMethod": zod.enum(['pickup', 'delivery']).default('pickup'),
-  "deliveryAddress": zod.string().nullable().optional(),
+  "deliveryMethod": zod.enum(['pickup', 'delivery']).default(createOrderResponseDeliveryMethodDefault),
+  "deliveryAddress": zod.string().nullish(),
   "status": zod.enum(['pending', 'accepted', 'rejected', 'preparing', 'ready', 'delivered']),
   "notes": zod.string().nullable(),
   "totalPrice": zod.number(),
@@ -246,7 +280,7 @@ export const CreateOrderResponse = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -261,6 +295,8 @@ export const TrackOrderQueryParams = zod.object({
   "phone": zod.coerce.string().optional()
 })
 
+export const trackOrderResponseDeliveryMethodDefault = `pickup`;
+
 export const TrackOrderResponseItem = zod.object({
   "id": zod.number().int(),
   "orderNumber": zod.string(),
@@ -268,8 +304,8 @@ export const TrackOrderResponseItem = zod.object({
   "phoneNumber": zod.string(),
   "pickupDate": zod.coerce.date(),
   "pickupTime": zod.string(),
-  "deliveryMethod": zod.enum(['pickup', 'delivery']).default('pickup'),
-  "deliveryAddress": zod.string().nullable().optional(),
+  "deliveryMethod": zod.enum(['pickup', 'delivery']).default(trackOrderResponseDeliveryMethodDefault),
+  "deliveryAddress": zod.string().nullish(),
   "status": zod.enum(['pending', 'accepted', 'rejected', 'preparing', 'ready', 'delivered']),
   "notes": zod.string().nullable(),
   "totalPrice": zod.number(),
@@ -283,7 +319,7 @@ export const TrackOrderResponseItem = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -327,6 +363,8 @@ export const GetOrderParams = zod.object({
   "orderId": zod.coerce.number().int()
 })
 
+export const getOrderResponseDeliveryMethodDefault = `pickup`;
+
 export const GetOrderResponse = zod.object({
   "id": zod.number().int(),
   "orderNumber": zod.string(),
@@ -334,8 +372,8 @@ export const GetOrderResponse = zod.object({
   "phoneNumber": zod.string(),
   "pickupDate": zod.coerce.date(),
   "pickupTime": zod.string(),
-  "deliveryMethod": zod.enum(['pickup', 'delivery']).default('pickup'),
-  "deliveryAddress": zod.string().nullable().optional(),
+  "deliveryMethod": zod.enum(['pickup', 'delivery']).default(getOrderResponseDeliveryMethodDefault),
+  "deliveryAddress": zod.string().nullish(),
   "status": zod.enum(['pending', 'accepted', 'rejected', 'preparing', 'ready', 'delivered']),
   "notes": zod.string().nullable(),
   "totalPrice": zod.number(),
@@ -349,7 +387,7 @@ export const GetOrderResponse = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -371,6 +409,8 @@ export const updateOrderBodyPhoneNumberMax = 32;
 
 export const updateOrderBodyPickupTimeMax = 32;
 
+export const updateOrderBodyDeliveryAddressMax = 300;
+
 
 
 export const UpdateOrderBody = zod.object({
@@ -379,7 +419,7 @@ export const UpdateOrderBody = zod.object({
   "pickupDate": zod.coerce.date().optional(),
   "pickupTime": zod.string().max(updateOrderBodyPickupTimeMax).optional(),
   "deliveryMethod": zod.enum(['pickup', 'delivery']).optional(),
-  "deliveryAddress": zod.string().max(300).nullable().optional(),
+  "deliveryAddress": zod.string().max(updateOrderBodyDeliveryAddressMax).nullish(),
   "notes": zod.string().optional(),
   "depositAmount": zod.number().optional(),
   "remainingBalance": zod.number().optional(),
@@ -388,6 +428,8 @@ export const UpdateOrderBody = zod.object({
   "status": zod.enum(['pending', 'accepted', 'rejected', 'preparing', 'ready', 'delivered']).optional()
 })
 
+export const updateOrderResponseDeliveryMethodDefault = `pickup`;
+
 export const UpdateOrderResponse = zod.object({
   "id": zod.number().int(),
   "orderNumber": zod.string(),
@@ -395,8 +437,8 @@ export const UpdateOrderResponse = zod.object({
   "phoneNumber": zod.string(),
   "pickupDate": zod.coerce.date(),
   "pickupTime": zod.string(),
-  "deliveryMethod": zod.enum(['pickup', 'delivery']).default('pickup'),
-  "deliveryAddress": zod.string().nullable().optional(),
+  "deliveryMethod": zod.enum(['pickup', 'delivery']).default(updateOrderResponseDeliveryMethodDefault),
+  "deliveryAddress": zod.string().nullish(),
   "status": zod.enum(['pending', 'accepted', 'rejected', 'preparing', 'ready', 'delivered']),
   "notes": zod.string().nullable(),
   "totalPrice": zod.number(),
@@ -410,7 +452,7 @@ export const UpdateOrderResponse = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -600,6 +642,7 @@ export const GetDashboardAnalyticsResponse = zod.object({
   "totalWeightKg": zod.number().optional(),
   "kilosSold": zod.number().optional(),
   "halfKilosSold": zod.number().optional(),
+  "quarterKilosSold": zod.number().optional(),
   "boxesSold": zod.number().optional(),
   "piecesSold": zod.number().optional(),
   "ordersCount": zod.number().int().optional(),

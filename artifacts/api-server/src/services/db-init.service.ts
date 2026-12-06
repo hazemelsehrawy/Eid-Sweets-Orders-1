@@ -21,6 +21,12 @@ export async function ensureDatabaseSchema(): Promise<void> {
       END $$;
 
       DO $$ BEGIN
+        ALTER TYPE category_unit ADD VALUE IF NOT EXISTS 'quarter_kilo';
+      EXCEPTION
+        WHEN duplicate_object THEN null;
+      END $$;
+
+      DO $$ BEGIN
         CREATE TYPE order_status AS ENUM ('pending', 'accepted', 'rejected', 'preparing', 'ready', 'delivered');
       EXCEPTION
         WHEN duplicate_object THEN null;
@@ -54,6 +60,10 @@ export async function ensureDatabaseSchema(): Promise<void> {
         half_kilo_price numeric(10, 2),
         half_kilo_stock numeric(10, 2) NOT NULL DEFAULT '0',
         half_kilo_threshold numeric(10, 2) NOT NULL DEFAULT '5',
+        quarter_kilo_enabled boolean NOT NULL DEFAULT false,
+        quarter_kilo_price numeric(10, 2),
+        quarter_kilo_stock numeric(10, 2) NOT NULL DEFAULT '0',
+        quarter_kilo_threshold numeric(10, 2) NOT NULL DEFAULT '5',
         image_url text,
         is_active boolean NOT NULL DEFAULT true
       );
@@ -122,6 +132,10 @@ export async function ensureDatabaseSchema(): Promise<void> {
         ADD COLUMN IF NOT EXISTS half_kilo_price numeric(10, 2),
         ADD COLUMN IF NOT EXISTS half_kilo_stock numeric(10, 2) NOT NULL DEFAULT '0',
         ADD COLUMN IF NOT EXISTS half_kilo_threshold numeric(10, 2) NOT NULL DEFAULT '5',
+        ADD COLUMN IF NOT EXISTS quarter_kilo_enabled boolean NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS quarter_kilo_price numeric(10, 2),
+        ADD COLUMN IF NOT EXISTS quarter_kilo_stock numeric(10, 2) NOT NULL DEFAULT '0',
+        ADD COLUMN IF NOT EXISTS quarter_kilo_threshold numeric(10, 2) NOT NULL DEFAULT '5',
         ADD COLUMN IF NOT EXISTS image_url text,
         ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true;
 

@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { getHijriDateInfo, formatDualDate, getUpcomingEidMilestones } from "./hijri";
 import { playOrderChime, unlockAudioContext } from "./audio";
 import { formatCairoDisplayDate, formatCurrency, parseOrdersQueryParams, validateEgyptianMobileNumber } from "./format";
-import { getHalfKiloPrice, normalizeDigitsToAscii, sanitizeCart } from "./cart";
+import { getHalfKiloPrice, getQuarterKiloPrice, normalizeDigitsToAscii, sanitizeCart } from "./cart";
 import { aggregateKitchenItems, formatReceiptPickupTime, isCashierOrder, sanitizeCsvCell } from "./admin-helpers";
 import { getWhatsAppLink } from "./whatsapp";
 import {
@@ -403,5 +403,29 @@ describe("developers config & contact links", () => {
 
     expect(getDeveloperTelHref(hazem)).toBe("tel:+201012264705");
     expect(getDeveloperTelHref(ahmed)).toBe("tel:+201014374814");
+  });
+});
+
+describe("quarter_kilo cart & pricing helpers", () => {
+  it("sanitizes quarter_kilo cart keys alongside kilo, half_kilo, box, and piece", () => {
+    const cleaned = sanitizeCart({
+      "1:kilo": 2,
+      "1:half_kilo": 1,
+      "1:quarter_kilo": 3,
+      "2:box": 1.5, // non-integer box rejected
+      "3:unknown": 2, // invalid unit rejected
+    });
+    expect(cleaned).toEqual({
+      "1:kilo": 2,
+      "1:half_kilo": 1,
+      "1:quarter_kilo": 3,
+    });
+  });
+
+  it("computes quarter-kilo price with explicit override or 2-decimal 1/4 fallback", () => {
+    expect(getQuarterKiloPrice({ pricePerUnit: 240, quarterKiloPrice: 70 })).toBe(70);
+    expect(getQuarterKiloPrice({ pricePerUnit: 240, quarterKiloPrice: null })).toBe(60);
+    expect(getQuarterKiloPrice({ pricePerUnit: 250, quarterKiloPrice: undefined })).toBe(62.5);
+    expect(getQuarterKiloPrice({ pricePerUnit: 275, quarterKiloPrice: 0 })).toBe(68.75);
   });
 });
