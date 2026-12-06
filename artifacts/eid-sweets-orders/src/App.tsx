@@ -2083,7 +2083,9 @@ function AdminShell({ children }: { children: ReactNode }) {
             </button>
           )}
 
-          {(canOrder || !isOwner) && <ShiftHeaderButton language={language} t={t} />}
+          {(canOrder || !isOwner) && (
+            <ShiftHeaderButton language={language} t={t} isOwner={isOwner} />
+          )}
 
           {canOrder && (
             <button
@@ -2445,16 +2447,26 @@ function AdminShell({ children }: { children: ReactNode }) {
               </button>
             </div>
 
-            <div className="mt-4 grid grid-cols-2 gap-3 rounded-2xl border border-border bg-muted/40 p-3.5 text-center">
-              <div>
+            {isOwner &&
+            !activeShift.revenueHidden &&
+            activeShift.deliveredRevenue !== null &&
+            activeShift.deliveredRevenue !== undefined ? (
+              <div className="mt-4 grid grid-cols-2 gap-3 rounded-2xl border border-border bg-muted/40 p-3.5 text-center">
+                <div>
+                  <p className="text-[11px] font-bold text-muted-foreground">{t('deliveredOrdersCount')}</p>
+                  <p className="mt-1 font-display text-xl font-bold tabular-nums">{activeShift.deliveredOrdersCount}</p>
+                </div>
+                <div>
+                  <p className="text-[11px] font-bold text-muted-foreground">{t('totalDeliveredRevenue')}</p>
+                  <p className="mt-1 font-display text-xl font-bold text-primary tabular-nums">{formatMoney(activeShift.deliveredRevenue)}</p>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-4 rounded-2xl border border-border bg-muted/40 p-3.5 text-center">
                 <p className="text-[11px] font-bold text-muted-foreground">{t('deliveredOrdersCount')}</p>
                 <p className="mt-1 font-display text-xl font-bold tabular-nums">{activeShift.deliveredOrdersCount}</p>
               </div>
-              <div>
-                <p className="text-[11px] font-bold text-muted-foreground">{t('totalDeliveredRevenue')}</p>
-                <p className="mt-1 font-display text-xl font-bold text-primary tabular-nums">{formatMoney(activeShift.deliveredRevenue)}</p>
-              </div>
-            </div>
+            )}
 
             <div className="mt-5 flex flex-col gap-2">
               <button
@@ -5443,7 +5455,7 @@ function AdminOverview() {
                           {language === 'ar' ? 'طلبات مسلّمة' : 'delivered'}
                         </span>
                         <span className="font-display text-lg font-bold text-primary tabular-nums">
-                          {formatMoney(shift.deliveredRevenue)}
+                          {formatMoney(shift.deliveredRevenue ?? 0)}
                         </span>
                       </div>
                     </Link>
@@ -11497,7 +11509,7 @@ function EmployeeRevenueProfilePage() {
                               : formatShiftClockTime(shift.endedAt, language)}
                           </span>
                           <span className="text-muted-foreground tabular-nums">
-                            ({formatMoney(shift.deliveredRevenue)})
+                            ({formatMoney(shift.deliveredRevenue ?? 0)})
                           </span>
                           {shift.status === 'active' && (
                             <button

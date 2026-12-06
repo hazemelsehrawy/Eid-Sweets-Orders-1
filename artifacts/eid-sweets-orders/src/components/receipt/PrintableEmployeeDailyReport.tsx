@@ -109,7 +109,7 @@ export function PrintableEmployeeDailyReport({
                 )}
               </td>
               <td>{shift.deliveredOrdersCount}</td>
-              <td>{formatCurrency(shift.deliveredRevenue, 'ar')}</td>
+              <td>{formatCurrency(shift.deliveredRevenue ?? 0, 'ar')}</td>
             </tr>
           ))}
           {day.offShiftOrdersCount > 0 && (

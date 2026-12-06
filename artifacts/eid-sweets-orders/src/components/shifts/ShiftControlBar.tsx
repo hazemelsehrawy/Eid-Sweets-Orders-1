@@ -37,8 +37,9 @@ export interface StaffShiftSummary {
   endedAt: string | null;
   status: 'active' | 'closed';
   deliveredOrdersCount: number;
-  deliveredRevenue: number;
-  paymentBreakdown: ShiftPaymentBreakdown;
+  deliveredRevenue: number | null;
+  paymentBreakdown: ShiftPaymentBreakdown | null;
+  revenueHidden?: boolean;
   notes: string | null;
   employeeName?: string;
   employeeUsername?: string;
@@ -169,14 +170,22 @@ export function useMyActiveShift(enabled: boolean) {
 export function ShiftHeaderButton({
   language,
   t,
+  isOwner = false,
 }: {
   language: Language;
   t: (key: CopyKey) => string;
+  isOwner?: boolean;
 }) {
   const queryClient = useQueryClient();
   const shiftGate = useContext(ShiftGateContext);
   const shiftQuery = useMyActiveShift(true);
   const activeShift = shiftQuery.data?.activeShift ?? null;
+  const canSeeShiftRevenue =
+    Boolean(isOwner) &&
+    Boolean(activeShift) &&
+    !activeShift?.revenueHidden &&
+    activeShift?.deliveredRevenue !== null &&
+    activeShift?.deliveredRevenue !== undefined;
   const [modalOpen, setModalOpen] = useState(false);
   const [handoverNotes, setHandoverNotes] = useState('');
   const [closedReceipt, setClosedReceipt] = useState<StaffShiftSummary | null>(null);
@@ -281,7 +290,9 @@ export function ShiftHeaderButton({
           </span>
           <span className="hidden md:inline text-emerald-700/70 dark:text-emerald-400/70">·</span>
           <span className="hidden md:inline tabular-nums font-bold">
-            {formatCurrency(activeShift.deliveredRevenue, language)}
+            {canSeeShiftRevenue
+              ? formatCurrency(activeShift.deliveredRevenue!, language)
+              : `${activeShift.deliveredOrdersCount} ${language === 'ar' ? 'طلب' : 'orders'}`}
           </span>
         </button>
       ) : (
@@ -360,43 +371,63 @@ export function ShiftHeaderButton({
               </button>
             </div>
 
-            <div className="mt-4 grid grid-cols-2 gap-3">
-              <div className="rounded-2xl border border-border bg-muted/40 p-3.5">
-                <p className="text-[11px] font-bold text-muted-foreground">
-                  {t('totalDeliveredRevenue')}
-                </p>
-                <p className="mt-1 font-display text-xl font-bold text-primary tabular-nums">
-                  {formatCurrency(activeShift.deliveredRevenue, language)}
-                </p>
-              </div>
-              <div className="rounded-2xl border border-border bg-muted/40 p-3.5">
-                <p className="text-[11px] font-bold text-muted-foreground">
-                  {t('deliveredOrdersCount')}
-                </p>
-                <p className="mt-1 font-display text-xl font-bold tabular-nums">
-                  {activeShift.deliveredOrdersCount}
-                </p>
-              </div>
-            </div>
+            {canSeeShiftRevenue && activeShift.paymentBreakdown ? (
+              <>
+                <div className="mt-4 grid grid-cols-2 gap-3">
+                  <div className="rounded-2xl border border-border bg-muted/40 p-3.5">
+                    <p className="text-[11px] font-bold text-muted-foreground">
+                      {t('totalDeliveredRevenue')}
+                    </p>
+                    <p className="mt-1 font-display text-xl font-bold text-primary tabular-nums">
+                      {formatCurrency(activeShift.deliveredRevenue!, language)}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border bg-muted/40 p-3.5">
+                    <p className="text-[11px] font-bold text-muted-foreground">
+                      {t('deliveredOrdersCount')}
+                    </p>
+                    <p className="mt-1 font-display text-xl font-bold tabular-nums">
+                      {activeShift.deliveredOrdersCount}
+                    </p>
+                  </div>
+                </div>
 
-            <div className="mt-4 rounded-2xl border border-border bg-card p-3.5 space-y-2 text-xs">
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">{language === 'ar' ? 'كاش / نقداً' : 'Cash'}</span>
-                <strong className="tabular-nums">{formatCurrency(activeShift.paymentBreakdown.cash, language)}</strong>
+                <div className="mt-4 rounded-2xl border border-border bg-card p-3.5 space-y-2 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">{language === 'ar' ? 'كاش / نقداً' : 'Cash'}</span>
+                    <strong className="tabular-nums">{formatCurrency(activeShift.paymentBreakdown.cash, language)}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">InstaPay</span>
+                    <strong className="tabular-nums">{formatCurrency(activeShift.paymentBreakdown.instapay, language)}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">{language === 'ar' ? 'فودافون كاش' : 'Vodafone Cash'}</span>
+                    <strong className="tabular-nums">{formatCurrency(activeShift.paymentBreakdown.vodafone_cash, language)}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">{language === 'ar' ? 'فيزا / بطاقة' : 'Card'}</span>
+                    <strong className="tabular-nums">{formatCurrency(activeShift.paymentBreakdown.card, language)}</strong>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="mt-4 space-y-2.5">
+                <div className="rounded-2xl border border-border bg-muted/40 p-4 text-center">
+                  <p className="text-[11px] font-bold text-muted-foreground">
+                    {t('deliveredOrdersCount')}
+                  </p>
+                  <p className="mt-1 font-display text-2xl font-bold tabular-nums">
+                    {activeShift.deliveredOrdersCount}
+                  </p>
+                </div>
+                <p className="text-[11px] text-center text-muted-foreground">
+                  {language === 'ar'
+                    ? 'إجمالي الإيراد وتفاصيل التحصيل تظهر لصاحب المحل فقط.'
+                    : 'Shift revenue and payment breakdown are visible to the Owner only.'}
+                </p>
               </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">InstaPay</span>
-                <strong className="tabular-nums">{formatCurrency(activeShift.paymentBreakdown.instapay, language)}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">{language === 'ar' ? 'فودافون كاش' : 'Vodafone Cash'}</span>
-                <strong className="tabular-nums">{formatCurrency(activeShift.paymentBreakdown.vodafone_cash, language)}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">{language === 'ar' ? 'فيزا / بطاقة' : 'Card'}</span>
-                <strong className="tabular-nums">{formatCurrency(activeShift.paymentBreakdown.card, language)}</strong>
-              </div>
-            </div>
+            )}
 
             <div className="mt-4">
               <label className="block text-xs font-bold text-muted-foreground mb-1.5">
@@ -477,9 +508,14 @@ export function ShiftHeaderButton({
               <p className="text-xs text-muted-foreground">
                 {t('deliveredOrdersCount')}: <strong className="text-foreground tabular-nums">{closedReceipt.deliveredOrdersCount}</strong>
               </p>
-              <p className="font-display text-2xl font-bold text-primary tabular-nums">
-                {formatCurrency(closedReceipt.deliveredRevenue, language)}
-              </p>
+              {isOwner &&
+                !closedReceipt.revenueHidden &&
+                closedReceipt.deliveredRevenue !== null &&
+                closedReceipt.deliveredRevenue !== undefined && (
+                  <p className="font-display text-2xl font-bold text-primary tabular-nums">
+                    {formatCurrency(closedReceipt.deliveredRevenue, language)}
+                  </p>
+                )}
             </div>
             <button
               type="button"
@@ -714,42 +750,18 @@ export function ActiveShiftGuard({
             </p>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div className="rounded-2xl border border-border bg-muted/40 p-3.5 text-center">
-              <p className="text-[11px] font-bold text-muted-foreground">
-                {t('totalDeliveredRevenue')}
-              </p>
-              <p className="mt-1 font-display text-xl font-bold text-primary tabular-nums">
-                {formatCurrency(justEndedShift.deliveredRevenue, language)}
-              </p>
-            </div>
-            <div className="rounded-2xl border border-border bg-muted/40 p-3.5 text-center">
-              <p className="text-[11px] font-bold text-muted-foreground">
-                {t('deliveredOrdersCount')}
-              </p>
-              <p className="mt-1 font-display text-xl font-bold tabular-nums">
-                {justEndedShift.deliveredOrdersCount}
-              </p>
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-border bg-muted/20 p-3.5 space-y-2 text-xs">
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">{language === 'ar' ? 'كاش / نقداً' : 'Cash'}</span>
-              <strong className="tabular-nums">{formatCurrency(justEndedShift.paymentBreakdown.cash, language)}</strong>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">InstaPay</span>
-              <strong className="tabular-nums">{formatCurrency(justEndedShift.paymentBreakdown.instapay, language)}</strong>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">{language === 'ar' ? 'فودافون كاش' : 'Vodafone Cash'}</span>
-              <strong className="tabular-nums">{formatCurrency(justEndedShift.paymentBreakdown.vodafone_cash, language)}</strong>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">{language === 'ar' ? 'فيزا / بطاقة' : 'Card'}</span>
-              <strong className="tabular-nums">{formatCurrency(justEndedShift.paymentBreakdown.card, language)}</strong>
-            </div>
+          <div className="rounded-2xl border border-border bg-muted/40 p-4 text-center space-y-1">
+            <p className="text-[11px] font-bold text-muted-foreground">
+              {t('deliveredOrdersCount')}
+            </p>
+            <p className="font-display text-2xl font-bold tabular-nums">
+              {justEndedShift.deliveredOrdersCount}
+            </p>
+            <p className="text-[11px] text-muted-foreground pt-1">
+              {language === 'ar'
+                ? 'تفاصيل الإيراد والتحصيل متاحة لصاحب المحل فقط.'
+                : 'Shift revenue and payment details are recorded for the Owner only.'}
+            </p>
           </div>
 
           {justEndedShift.notes && (

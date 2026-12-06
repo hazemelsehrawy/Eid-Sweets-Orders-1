@@ -508,7 +508,7 @@ describe("API HTTP Integration Tests (Supertest)", () => {
       });
     expect(ownerPosRes.status).toBe(201);
 
-    // 5. GET /shifts/me reflects only staff's active shift live totals
+    // 5. GET /shifts/me hides revenue & payment breakdown from non-owner staff (blind handover)
     const meRes = await request(app)
       .get("/shifts/me")
       .set("Authorization", `Bearer ${staffToken}`);
@@ -517,9 +517,9 @@ describe("API HTTP Integration Tests (Supertest)", () => {
       (staffPosRes.body.totalPrice + onlinePendingRes.body.totalPrice).toFixed(2),
     );
     expect(meRes.body.activeShift.deliveredOrdersCount).toBe(2);
-    expect(meRes.body.activeShift.deliveredRevenue).toBe(expectedStaffShiftRev);
-    expect(meRes.body.activeShift.paymentBreakdown.instapay).toBe(staffPosRes.body.totalPrice);
-    expect(meRes.body.activeShift.paymentBreakdown.vodafone_cash).toBe(onlinePendingRes.body.totalPrice);
+    expect(meRes.body.activeShift.deliveredRevenue).toBeNull();
+    expect(meRes.body.activeShift.paymentBreakdown).toBeNull();
+    expect(meRes.body.activeShift.revenueHidden).toBe(true);
 
     // 6. RBAC: regular staff cannot access Owner-only overview or employee profile
     const forbiddenOverview = await request(app)
@@ -532,7 +532,7 @@ describe("API HTTP Integration Tests (Supertest)", () => {
       .set("Authorization", `Bearer ${staffToken}`);
     expect(forbiddenProfile.status).toBe(403);
 
-    // 7. Staff ends shift with handover notes -> freezes totals
+    // 7. Staff ends shift with handover notes -> freezes totals, still redacted from staff response
     const endRes = await request(app)
       .post("/shifts/end")
       .set("Authorization", `Bearer ${staffToken}`)
@@ -540,7 +540,9 @@ describe("API HTTP Integration Tests (Supertest)", () => {
     expect(endRes.status).toBe(200);
     expect(endRes.body.shift.status).toBe("closed");
     expect(endRes.body.shift.deliveredOrdersCount).toBe(2);
-    expect(endRes.body.shift.deliveredRevenue).toBe(expectedStaffShiftRev);
+    expect(endRes.body.shift.deliveredRevenue).toBeNull();
+    expect(endRes.body.shift.paymentBreakdown).toBeNull();
+    expect(endRes.body.shift.revenueHidden).toBe(true);
     expect(endRes.body.shift.notes).toBe("تم تسليم الدرج كامل");
 
     // 8. Owner views /shifts/overview and /staff/users/:userId/revenue-profile
@@ -577,12 +579,14 @@ describe("API HTTP Integration Tests (Supertest)", () => {
     expect(ownerToday.offShiftOrdersCount).toBeGreaterThanOrEqual(1);
     expect(ownerToday.offShiftRevenue).toBeGreaterThanOrEqual(offShiftPrice);
 
-    // Clean up owner active shift for cleanliness
+    // Owner closing their own shift still receives full revenue & payment breakdown
     const ownerEndRes = await request(app)
       .post("/shifts/end")
       .set("Authorization", `Bearer ${ownerToken}`)
       .send({});
     expect(ownerEndRes.status).toBe(200);
+    expect(typeof ownerEndRes.body.shift.deliveredRevenue).toBe("number");
+    expect(ownerEndRes.body.shift.paymentBreakdown).toBeTruthy();
   });
 });
 

@@ -4159,6 +4159,18 @@ router.get("/dashboard/analytics", ...requireOperationalPermission("analytics"),
 /* STAFF SHIFTS & PER-EMPLOYEE DELIVERED REVENUE ENDPOINTS                    */
 /* ========================================================================== */
 
+function redactShiftRevenueForStaff<
+  T extends { deliveredRevenue?: any; paymentBreakdown?: any } | null,
+>(shift: T, user: { role?: string } | null | undefined): T {
+  if (!shift || isOwner(user as any)) return shift;
+  return {
+    ...shift,
+    deliveredRevenue: null,
+    paymentBreakdown: null,
+    revenueHidden: true,
+  };
+}
+
 router.get("/shifts/me", requireApprovedStaff(), async (req, res, next) => {
   try {
     res.setHeader("Cache-Control", "no-store");
@@ -4168,7 +4180,7 @@ router.get("/shifts/me", requireApprovedStaff(), async (req, res, next) => {
       return;
     }
     const activeShift = await getActiveShiftForUser(String(user.id));
-    res.json({ activeShift });
+    res.json({ activeShift: redactShiftRevenueForStaff(activeShift, user) });
   } catch (error) {
     next(error);
   }
@@ -4182,7 +4194,7 @@ router.post("/shifts/start", requireApprovedStaff(), async (req, res, next) => {
       return;
     }
     const shift = await startShiftForUser(String(user.id));
-    res.status(201).json({ shift });
+    res.status(201).json({ shift: redactShiftRevenueForStaff(shift, user) });
   } catch (error) {
     if (error instanceof ShiftConflictError) {
       res.status(409).json({ error: error.message });
@@ -4204,7 +4216,7 @@ router.post("/shifts/end", requireApprovedStaff(), async (req, res, next) => {
         ? sanitizeTextInput(req.body.notes, 500, { allowNewlines: true }) || undefined
         : undefined;
     const shift = await endShiftForUser(String(user.id), notes);
-    res.json({ shift });
+    res.json({ shift: redactShiftRevenueForStaff(shift, user) });
   } catch (error) {
     if (error instanceof ShiftNotFoundError) {
       res.status(404).json({ error: error.message });
