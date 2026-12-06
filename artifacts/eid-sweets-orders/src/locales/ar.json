@@ -23,6 +23,8 @@
   "addSweet": "اختار حلو من الرف وابدأ علبة العيد.",
   "soldOut": "نفدت الكمية",
   "left": "متبقي",
+  "available": "متاح",
+  "unavailable": "غير متاح",
   "addToBox": "أضف للعلبة",
   "estimatedTotal": "الإجمالي المتوقع",
   "pickupDetails": "اختار تفاصيل الاستلام",

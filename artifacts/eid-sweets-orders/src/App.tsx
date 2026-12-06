@@ -2819,7 +2819,6 @@ function HomePage() {
                                 {/* 1 Kilo Option */}
                                 {(() => {
                                   const availKilo = category.availableStock !== undefined ? category.availableStock : category.stockQuantity;
-                                  const isLowKilo = availKilo <= (category.lowStockThreshold || 0);
                                   const currentKiloQty = cart[`${category.id}:kilo`] || 0;
                                   return (
                                     <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2 rounded-xl bg-muted/40 border border-border/50">
@@ -2828,8 +2827,8 @@ function HomePage() {
                                           <span className="text-xs font-bold text-foreground">{t('kiloUnit')}</span>
                                           <span className="text-[11px] font-mono text-muted-foreground">({formatMoney(category.pricePerUnit)})</span>
                                         </div>
-                                        <span className={`block text-[11px] ${isLowKilo ? 'font-bold text-[hsl(3_58%_48%)]' : 'text-muted-foreground'}`}>
-                                          {availKilo > 0 ? `${availKilo} ${t('kiloUnit')} ${t('left')}` : t('soldOutKilo')}
+                                        <span className={`block text-[11px] font-semibold ${availKilo > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-[hsl(3_58%_48%)]'}`}>
+                                          {availKilo > 0 ? t('available') : t('unavailable')}
                                         </span>
                                       </div>
                                       <div className="flex items-center gap-1.5">
@@ -2868,8 +2867,6 @@ function HomePage() {
                                 {(() => {
                                   const halfPrice = getHalfKiloPrice(category);
                                   const availHalf = category.availableHalfKiloStock !== undefined ? category.availableHalfKiloStock : (category.halfKiloStock ?? 0);
-                                  const halfThreshold = category.halfKiloThreshold ?? 5;
-                                  const isLowHalf = availHalf <= halfThreshold;
                                   const currentHalfQty = cart[`${category.id}:half_kilo`] || 0;
                                   return (
                                     <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2 rounded-xl bg-muted/40 border border-border/50">
@@ -2878,8 +2875,8 @@ function HomePage() {
                                           <span className="text-xs font-bold text-foreground">{t('halfKiloUnit')}</span>
                                           <span className="text-[11px] font-mono text-muted-foreground">({formatMoney(halfPrice)})</span>
                                         </div>
-                                        <span className={`block text-[11px] ${isLowHalf ? 'font-bold text-[hsl(3_58%_48%)]' : 'text-muted-foreground'}`}>
-                                          {availHalf > 0 ? `${availHalf} ${t('halfKiloUnit')} ${t('left')}` : t('soldOutHalfKilo')}
+                                        <span className={`block text-[11px] font-semibold ${availHalf > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-[hsl(3_58%_48%)]'}`}>
+                                          {availHalf > 0 ? t('available') : t('unavailable')}
                                         </span>
                                       </div>
                                       <div className="flex items-center gap-1.5">
@@ -2920,8 +2917,8 @@ function HomePage() {
                                 const currentRegQty = cart[`${category.id}:${category.unit}`] || 0;
                                 return (
                                   <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-                                    <span className={`text-xs ${availReg <= (category.lowStockThreshold || 0) ? 'font-bold text-[hsl(3_58%_48%)]' : 'text-muted-foreground'}`}>
-                                      {availReg > 0 ? `${availReg} ${getUnitLabel(category.unit, language)} ${t('left')}` : t('soldOut')}
+                                    <span className={`text-xs font-semibold ${availReg > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-[hsl(3_58%_48%)]'}`}>
+                                      {availReg > 0 ? t('available') : t('unavailable')}
                                     </span>
                                     <div className="flex items-center gap-1.5 sm:gap-2">
                                       {currentRegQty > 0 ? (

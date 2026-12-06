@@ -23,6 +23,8 @@
   "addSweet": "Add a sweet from the shelf to start your Eid box.",
   "soldOut": "Sold out",
   "left": "left",
+  "available": "Available",
+  "unavailable": "Unavailable",
   "addToBox": "Add to box",
   "estimatedTotal": "Estimated total",
   "pickupDetails": "Choose pickup details",
