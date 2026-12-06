@@ -202,6 +202,7 @@ export async function getActiveReservations(
         .groupBy(orderItemsTable.categoryId, orderItemsTable.unit);
 
       for (const row of activeRows) {
+        if (row.unit === "amount") continue;
         const current = result.get(row.categoryId) || { regular: 0, halfKilo: 0, quarterKilo: 0 };
         const qty = numberValue(row.totalQty);
         if (row.unit === "half_kilo") {
@@ -226,6 +227,7 @@ export async function getActiveReservations(
   for (const order of fallbackOrders) {
     if (ACTIVE_ORDER_STATUSES.includes(order.status as any)) {
       for (const item of order.items) {
+        if (item.unit === "amount") continue;
         if (filterCategoryIds && filterCategoryIds.length > 0 && !filterCategoryIds.includes(item.categoryId)) {
           continue;
         }

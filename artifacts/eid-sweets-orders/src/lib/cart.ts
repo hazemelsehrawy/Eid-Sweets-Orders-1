@@ -1,7 +1,14 @@
-export type CartUnit = 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
+export type CartUnit = 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece' | 'amount';
 
-const CART_KEY_PATTERN = /^(\d+):(kilo|half_kilo|quarter_kilo|box|piece)$/;
-const VALID_CART_UNITS = new Set<CartUnit>(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']);
+const CART_KEY_PATTERN = /^(\d+):(kilo|half_kilo|quarter_kilo|box|piece|amount)$/;
+const VALID_CART_UNITS = new Set<CartUnit>([
+  'kilo',
+  'half_kilo',
+  'quarter_kilo',
+  'box',
+  'piece',
+  'amount',
+]);
 
 /**
  * Normalizes Arabic-Indic (٠-٩) and Persian (۰-۹) digits to ASCII 0-9.
@@ -33,7 +40,8 @@ export function sanitizeCart(raw: unknown): Record<string, number> {
     }
 
     const qty = typeof rawQty === 'number' ? rawQty : Number(rawQty);
-    if (!Number.isFinite(qty) || qty <= 0 || qty > 1000) {
+    const maxQty = unit === 'amount' ? 50000 : 1000;
+    if (!Number.isFinite(qty) || qty <= 0 || qty > maxQty) {
       continue;
     }
 

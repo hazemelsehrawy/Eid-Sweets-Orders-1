@@ -38,12 +38,21 @@ export const toCategory = (
   const stockQuantity = numberValue(row.stockQuantity);
   const halfKiloStock = numberValue(row.halfKiloStock);
   const quarterKiloStock = numberValue(row.quarterKiloStock);
-  const reservedStock = reservation?.regular ?? 0;
-  const reservedHalfKiloStock = reservation?.halfKilo ?? 0;
-  const reservedQuarterKiloStock = reservation?.quarterKilo ?? 0;
-  const availableStock = Math.max(0, Number((stockQuantity - reservedStock).toFixed(2)));
-  const availableHalfKiloStock = Math.max(0, Number((halfKiloStock - reservedHalfKiloStock).toFixed(2)));
-  const availableQuarterKiloStock = Math.max(0, Number((quarterKiloStock - reservedQuarterKiloStock).toFixed(2)));
+  const isAmountUnit = row.unit === "amount";
+  const reservedStock = isAmountUnit ? 0 : (reservation?.regular ?? 0);
+  const reservedHalfKiloStock = isAmountUnit ? 0 : (reservation?.halfKilo ?? 0);
+  const reservedQuarterKiloStock = isAmountUnit ? 0 : (reservation?.quarterKilo ?? 0);
+  const availableStock = isAmountUnit
+    ? stockQuantity > 0
+      ? 1
+      : 0
+    : Math.max(0, Number((stockQuantity - reservedStock).toFixed(2)));
+  const availableHalfKiloStock = isAmountUnit
+    ? 0
+    : Math.max(0, Number((halfKiloStock - reservedHalfKiloStock).toFixed(2)));
+  const availableQuarterKiloStock = isAmountUnit
+    ? 0
+    : Math.max(0, Number((quarterKiloStock - reservedQuarterKiloStock).toFixed(2)));
 
   return {
     id: row.id,
@@ -75,7 +84,7 @@ export const toCategory = (
 export interface FallbackCategory {
   id: number;
   name: string;
-  unit: "kilo" | "half_kilo" | "quarter_kilo" | "box" | "piece";
+  unit: "kilo" | "half_kilo" | "quarter_kilo" | "box" | "piece" | "amount";
   pricePerUnit: number;
   stockQuantity: number;
   lowStockThreshold: number;

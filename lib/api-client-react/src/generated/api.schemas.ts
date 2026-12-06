@@ -18,6 +18,7 @@ export const CategoryUnit = {
   quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
+  amount: 'amount',
 } as const;
 
 export interface Category {
@@ -53,6 +54,7 @@ export const CategoryInputUnit = {
   quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
+  amount: 'amount',
 } as const;
 
 export interface CategoryInput {
@@ -87,6 +89,7 @@ export const CategoryUpdateUnit = {
   quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
+  amount: 'amount',
 } as const;
 
 export interface CategoryUpdate {
@@ -135,6 +138,7 @@ export const OrderItemUnit = {
   quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
+  amount: 'amount',
 } as const;
 
 export interface OrderItem {
@@ -230,6 +234,7 @@ export const OrderItemInputUnit = {
   quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
+  amount: 'amount',
 } as const;
 
 export interface OrderItemInput {

@@ -15,4 +15,5 @@ export const CategoryUpdateUnit = {
   quarter_kilo: 'quarter_kilo',
   box: 'box',
   piece: 'piece',
+  amount: 'amount',
 } as const;

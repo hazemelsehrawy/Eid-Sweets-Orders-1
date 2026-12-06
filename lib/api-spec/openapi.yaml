@@ -459,7 +459,7 @@ components:
         name: { type: string }
         unit:
           type: string
-          enum: [kilo, half_kilo, quarter_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece, amount]
         pricePerUnit: { type: number }
         stockQuantity: { type: number }
         lowStockThreshold: { type: number }
@@ -485,7 +485,7 @@ components:
         name: { type: string, minLength: 1, maxLength: 160 }
         unit:
           type: string
-          enum: [kilo, half_kilo, quarter_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece, amount]
         pricePerUnit: { type: number, minimum: 0 }
         stockQuantity: { type: number, minimum: 0 }
         lowStockThreshold: { type: number, minimum: 0, default: 5 }
@@ -503,7 +503,7 @@ components:
         name: { type: string, minLength: 1, maxLength: 160 }
         unit:
           type: string
-          enum: [kilo, half_kilo, quarter_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece, amount]
         pricePerUnit: { type: number, minimum: 0 }
         stockQuantity: { type: number, minimum: 0 }
         lowStockThreshold: { type: number, minimum: 0 }
@@ -529,7 +529,7 @@ components:
         categoryName: { type: string }
         unit:
           type: string
-          enum: [kilo, half_kilo, quarter_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece, amount]
         quantity: { type: number }
         subtotal: { type: number }
     Order:
@@ -605,7 +605,7 @@ components:
         quantity: { type: number, minimum: 0.25 }
         unit:
           type: string
-          enum: [kilo, half_kilo, quarter_kilo, box, piece]
+          enum: [kilo, half_kilo, quarter_kilo, box, piece, amount]
     OrderUpdate:
       type: object
       properties:

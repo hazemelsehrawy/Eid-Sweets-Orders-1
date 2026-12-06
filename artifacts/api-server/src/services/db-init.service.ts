@@ -27,6 +27,12 @@ export async function ensureDatabaseSchema(): Promise<void> {
       END $$;
 
       DO $$ BEGIN
+        ALTER TYPE category_unit ADD VALUE IF NOT EXISTS 'amount';
+      EXCEPTION
+        WHEN duplicate_object THEN null;
+      END $$;
+
+      DO $$ BEGIN
         CREATE TYPE order_status AS ENUM ('pending', 'accepted', 'rejected', 'preparing', 'ready', 'delivered');
       EXCEPTION
         WHEN duplicate_object THEN null;

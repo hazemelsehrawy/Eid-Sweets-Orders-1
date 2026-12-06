@@ -23,7 +23,7 @@ export const HealthCheckResponse = zod.object({
 export const ListCategoriesResponseItem = zod.object({
   "id": zod.number().int(),
   "name": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "pricePerUnit": zod.number(),
   "stockQuantity": zod.number(),
   "lowStockThreshold": zod.number().optional(),
@@ -62,7 +62,7 @@ export const createCategoryBodyLowStockThresholdMin = 0;
 
 export const CreateCategoryBody = zod.object({
   "name": zod.string().min(1).max(createCategoryBodyNameMax),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "pricePerUnit": zod.number().min(createCategoryBodyPricePerUnitMin),
   "stockQuantity": zod.number().min(createCategoryBodyStockQuantityMin),
   "lowStockThreshold": zod.number().min(createCategoryBodyLowStockThresholdMin).default(createCategoryBodyLowStockThresholdDefault),
@@ -79,7 +79,7 @@ export const CreateCategoryBody = zod.object({
 export const CreateCategoryResponse = zod.object({
   "id": zod.number().int(),
   "name": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "pricePerUnit": zod.number(),
   "stockQuantity": zod.number(),
   "lowStockThreshold": zod.number().optional(),
@@ -120,7 +120,7 @@ export const updateCategoryBodyLowStockThresholdMin = 0;
 
 export const UpdateCategoryBody = zod.object({
   "name": zod.string().min(1).max(updateCategoryBodyNameMax).optional(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']).optional(),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']).optional(),
   "pricePerUnit": zod.number().min(updateCategoryBodyPricePerUnitMin).optional(),
   "stockQuantity": zod.number().min(updateCategoryBodyStockQuantityMin).optional(),
   "lowStockThreshold": zod.number().min(updateCategoryBodyLowStockThresholdMin).optional(),
@@ -139,7 +139,7 @@ export const UpdateCategoryBody = zod.object({
 export const UpdateCategoryResponse = zod.object({
   "id": zod.number().int(),
   "name": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "pricePerUnit": zod.number(),
   "stockQuantity": zod.number(),
   "lowStockThreshold": zod.number().optional(),
@@ -205,7 +205,7 @@ export const ListOrdersResponseItem = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -252,7 +252,7 @@ export const CreateOrderBody = zod.object({
   "items": zod.array(zod.object({
   "categoryId": zod.number().int(),
   "quantity": zod.number().min(createOrderBodyItemsItemQuantityMin),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']).optional()
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']).optional()
 })).min(1).max(createOrderBodyItemsMax)
 })
 
@@ -280,7 +280,7 @@ export const CreateOrderResponse = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -319,7 +319,7 @@ export const TrackOrderResponseItem = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -387,7 +387,7 @@ export const GetOrderResponse = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))
@@ -452,7 +452,7 @@ export const UpdateOrderResponse = zod.object({
   "id": zod.number().int(),
   "categoryId": zod.number().int(),
   "categoryName": zod.string(),
-  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece']),
+  "unit": zod.enum(['kilo', 'half_kilo', 'quarter_kilo', 'box', 'piece', 'amount']),
   "quantity": zod.number(),
   "subtotal": zod.number()
 }))

@@ -56,6 +56,7 @@ export async function getAggregatedDashboardSummary() {
         .where(
           and(
             eq(categoriesTable.isActive, true),
+            sql`${categoriesTable.unit} != 'amount'`,
             sql`(${categoriesTable.stockQuantity}::numeric <= ${categoriesTable.lowStockThreshold}::numeric or (${categoriesTable.unit} = 'kilo' and ${categoriesTable.halfKiloPrice} is not null and ${categoriesTable.halfKiloStock}::numeric <= ${categoriesTable.halfKiloThreshold}::numeric) or (${categoriesTable.unit} = 'kilo' and ${categoriesTable.quarterKiloEnabled} = true and ${categoriesTable.quarterKiloStock}::numeric <= ${categoriesTable.quarterKiloThreshold}::numeric))`,
           ),
         );

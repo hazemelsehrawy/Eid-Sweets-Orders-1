@@ -457,6 +457,7 @@ const unitLabels: Record<string, string> = {
   quarter_kilo: '0.25 kg',
   box: 'box',
   piece: 'piece',
+  amount: 'EGP',
 };
 const unitLabelsAr: Record<string, string> = {
   kilo: 'كيلو',
@@ -464,6 +465,7 @@ const unitLabelsAr: Record<string, string> = {
   quarter_kilo: 'ربع كيلو',
   box: 'علبة',
   piece: 'قطعة',
+  amount: 'ج.م.',
 };
 const getUnitLabel = (unit: string, language: Language) => (language === 'ar' ? unitLabelsAr[unit] : unitLabels[unit]) || unit;
 
@@ -899,8 +901,9 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
   const createOrder = useCreateOrder();
 
   const [search, setSearch] = useState('');
-  const [filterUnit, setFilterUnit] = useState<'all' | 'kilo' | 'box' | 'piece'>('all');
+  const [filterUnit, setFilterUnit] = useState<'all' | 'kilo' | 'box' | 'piece' | 'amount'>('all');
   const [cart, setCart] = useState<Record<string, number>>({});
+  const [posCustomAmounts, setPosCustomAmounts] = useState<Record<number, string>>({});
   const [deliveryMethod, setDeliveryMethod] = useState<'pickup' | 'delivery'>('pickup');
   const [deliveryAddress, setDeliveryAddress] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
@@ -976,7 +979,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     const lines: Array<{
       categoryId: number;
       category: Category;
-      unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
+      unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece' | 'amount';
       quantity: number;
       unitPrice: number;
       subtotal: number;
@@ -984,15 +987,20 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     }> = [];
     for (const [key, qty] of Object.entries(cart)) {
       if (qty <= 0) continue;
-      const [idStr, unit] = key.split(':') as [string, 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece'];
+      const [idStr, unit] = key.split(':') as [
+        string,
+        'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece' | 'amount',
+      ];
       const cat = activeCategories.find((c) => c.id === Number(idStr));
       if (!cat) continue;
       const unitPrice =
-        unit === 'half_kilo'
-          ? getHalfKiloPrice(cat)
-          : unit === 'quarter_kilo'
-            ? getQuarterKiloPrice(cat)
-            : cat.pricePerUnit;
+        unit === 'amount'
+          ? 1
+          : unit === 'half_kilo'
+            ? getHalfKiloPrice(cat)
+            : unit === 'quarter_kilo'
+              ? getQuarterKiloPrice(cat)
+              : cat.pricePerUnit;
       lines.push({
         categoryId: cat.id,
         category: cat,
@@ -1007,7 +1015,10 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
   }, [cart, activeCategories]);
 
   const totalPrice = useMemo(() => cartLines.reduce((sum, line) => sum + line.subtotal, 0), [cartLines]);
-  const totalItemsCount = useMemo(() => cartLines.reduce((sum, line) => sum + line.quantity, 0), [cartLines]);
+  const totalItemsCount = useMemo(
+    () => cartLines.reduce((sum, line) => sum + (line.unit === 'amount' ? 1 : line.quantity), 0),
+    [cartLines],
+  );
 
   const numReceived = parseFloat(receivedCash) || 0;
   const changeDue = Math.max(0, numReceived - totalPrice);
@@ -1016,17 +1027,20 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     const key = `${id}:${unit}`;
     setPosError('');
     const cat = activeCategories.find((c) => c.id === id);
-    const maxAvail = cat
-      ? unit === 'half_kilo'
-        ? (cat.availableHalfKiloStock ?? cat.halfKiloStock ?? 0)
-        : unit === 'quarter_kilo'
-          ? (cat.availableQuarterKiloStock ?? cat.quarterKiloStock ?? 0)
-          : (cat.availableStock ?? cat.stockQuantity)
-      : Infinity;
+    const maxAvail =
+      unit === 'amount'
+        ? 50000
+        : cat
+          ? unit === 'half_kilo'
+            ? (cat.availableHalfKiloStock ?? cat.halfKiloStock ?? 0)
+            : unit === 'quarter_kilo'
+              ? (cat.availableQuarterKiloStock ?? cat.quarterKiloStock ?? 0)
+              : (cat.availableStock ?? cat.stockQuantity)
+          : Infinity;
     setCart((curr) => {
-      const nextRaw = Math.max(0, (curr[key] || 0) + delta);
+      const nextRaw = Math.max(0, Number(((curr[key] || 0) + delta).toFixed(2)));
       const next = delta > 0 ? Math.min(nextRaw, Math.max(0, maxAvail)) : nextRaw;
-      if (next === 0) {
+      if (next <= 0) {
         const nextMap = { ...curr };
         delete nextMap[key];
         return nextMap;
@@ -1131,6 +1145,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
     if (unit === 'kilo') return language === 'ar' ? 'كجم' : '1 kg';
     if (unit === 'box') return language === 'ar' ? 'علبة' : 'Box';
     if (unit === 'piece') return language === 'ar' ? 'قطعة' : 'Pc';
+    if (unit === 'amount') return language === 'ar' ? 'ج.م.' : 'EGP';
     return unit;
   };
 
@@ -1231,7 +1246,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
 
               {/* Unit Filter Chips */}
               <div className="flex items-center gap-1 overflow-x-auto">
-                {(['all', 'kilo', 'box', 'piece'] as const).map((u) => (
+                {(['all', 'kilo', 'box', 'piece', 'amount'] as const).map((u) => (
                   <button
                     key={u}
                     type="button"
@@ -1248,7 +1263,9 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                       ? (language === 'ar' ? 'كيلو (وزن)' : 'Kilo')
                       : u === 'box'
                       ? (language === 'ar' ? 'علب' : 'Boxes')
-                      : (language === 'ar' ? 'قطع' : 'Pieces')}
+                      : u === 'piece'
+                      ? (language === 'ar' ? 'قطع' : 'Pieces')
+                      : t('byAmount')}
                   </button>
                 ))}
               </div>
@@ -1305,12 +1322,20 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                           </h4>
                           <div className="mt-1 flex items-center justify-between text-[11px]">
                             <span className="font-mono-ui font-bold text-primary">
-                              {money.format(cat.pricePerUnit)}
+                              {cat.unit === 'amount'
+                                ? cat.pricePerUnit > 0
+                                  ? `${language === 'ar' ? 'حد أدنى' : 'Min'} ${money.format(cat.pricePerUnit)}`
+                                  : t('byAmount')
+                                : money.format(cat.pricePerUnit)}
                             </span>
                             <span className="text-[10px] text-muted-foreground font-medium">
-                              {isKilo
-                                ? `${regAvail} ${t('kiloUnit')}`
-                                : `${regAvail} ${getUnitBadge(cat.unit)}`}
+                              {cat.unit === 'amount'
+                                ? regAvail > 0
+                                  ? t('available')
+                                  : t('unavailable')
+                                : isKilo
+                                  ? `${regAvail} ${t('kiloUnit')}`
+                                  : `${regAvail} ${getUnitBadge(cat.unit)}`}
                             </span>
                           </div>
                         </div>
@@ -1353,6 +1378,58 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                                 <span>{t('quickAddQuarterKilo')}</span>
                               </button>
                             )}
+                          </div>
+                        ) : cat.unit === 'amount' ? (
+                          <div className="mt-2.5 space-y-1.5">
+                            <div className="grid grid-cols-3 gap-1">
+                              {[50, 100, 200].map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  disabled={regAvail <= 0 || preset < cat.pricePerUnit}
+                                  data-testid={`pos-add-amount-${cat.id}-${preset}`}
+                                  onClick={() => add(cat.id, 'amount', preset)}
+                                  className="rounded-lg bg-primary/10 hover:bg-primary hover:text-primary-foreground py-1 text-[10px] font-bold text-primary transition-all active:scale-95 disabled:opacity-40 disabled:pointer-events-none"
+                                >
+                                  +{preset}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="number"
+                                min={Math.max(1, cat.pricePerUnit)}
+                                step="1"
+                                disabled={regAvail <= 0}
+                                value={posCustomAmounts[cat.id] ?? ''}
+                                onChange={(e) =>
+                                  setPosCustomAmounts((prev) => ({ ...prev, [cat.id]: e.target.value }))
+                                }
+                                placeholder={t('amountUnit')}
+                                className="w-full min-w-0 rounded-lg border border-input bg-background px-2 py-1 text-[11px] outline-none focus:border-primary disabled:opacity-40"
+                              />
+                              <button
+                                type="button"
+                                disabled={regAvail <= 0}
+                                onClick={() => {
+                                  const raw = Number(normalizeDigitsToAscii(posCustomAmounts[cat.id] || ''));
+                                  const minAmt = Math.max(1, cat.pricePerUnit);
+                                  if (!Number.isFinite(raw) || raw < minAmt) {
+                                    setPosError(
+                                      language === 'ar'
+                                        ? `الحد الأدنى لـ "${cat.name}" هو ${minAmt} ج.م.`
+                                        : `Minimum for "${cat.name}" is ${minAmt} EGP.`,
+                                    );
+                                    return;
+                                  }
+                                  add(cat.id, 'amount', Number(raw.toFixed(2)));
+                                  setPosCustomAmounts((prev) => ({ ...prev, [cat.id]: '' }));
+                                }}
+                                className="shrink-0 rounded-lg bg-primary px-2 py-1 text-[11px] font-bold text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
+                              >
+                                +
+                              </button>
+                            </div>
                           </div>
                         ) : (
                           <button
@@ -1494,10 +1571,14 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                           <p className="font-bold text-foreground truncate">{line.category.name}</p>
                           <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground mt-0.5">
                             <span className="rounded-md bg-muted px-1.5 py-0.5 font-bold">
-                              {getUnitBadge(line.unit)}
+                              {line.unit === 'amount' ? t('byAmount') : getUnitBadge(line.unit)}
                             </span>
-                            <span>×</span>
-                            <span className="font-mono">{money.format(line.unitPrice)}</span>
+                            {line.unit !== 'amount' && (
+                              <>
+                                <span>×</span>
+                                <span className="font-mono">{money.format(line.unitPrice)}</span>
+                              </>
+                            )}
                           </div>
                         </div>
 
@@ -1505,7 +1586,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
-                            onClick={() => add(line.categoryId, line.unit, -1)}
+                            onClick={() => add(line.categoryId, line.unit, line.unit === 'amount' ? -10 : -1)}
                             className="size-6 grid place-items-center rounded-lg border border-border bg-muted hover:bg-muted/80 text-foreground transition-all active:scale-95"
                           >
                             <Minus size={11} />
@@ -1515,7 +1596,7 @@ function QuickOrderPosModal({ isOpen, onClose }: { isOpen: boolean; onClose: () 
                           </span>
                           <button
                             type="button"
-                            onClick={() => add(line.categoryId, line.unit, 1)}
+                            onClick={() => add(line.categoryId, line.unit, line.unit === 'amount' ? 10 : 1)}
                             className="size-6 grid place-items-center rounded-lg border border-border bg-muted hover:bg-muted/80 text-foreground transition-all active:scale-95"
                           >
                             <Plus size={11} />
@@ -2567,6 +2648,8 @@ function HomePage() {
   }, [cart]);
   const [step, setStep] = useState<'shop' | 'details' | 'success'>('shop');
   const [completedOrder, setCompletedOrder] = useState<Order | null>(null);
+  const [customAmounts, setCustomAmounts] = useState<Record<number, string>>({});
+  const [amountErrors, setAmountErrors] = useState<Record<number, string>>({});
   const [customer, setCustomer] = useState(() => ({
     name: '',
     phone: '',
@@ -2587,7 +2670,7 @@ function HomePage() {
   const cartLines = useMemo(() => {
     const lines: Array<{
       category: Category;
-      unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
+      unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece' | 'amount';
       quantity: number;
       unitPrice: number;
       lineTotal: number;
@@ -2595,18 +2678,23 @@ function HomePage() {
     }> = [];
     for (const [key, qty] of Object.entries(cart)) {
       if (!Number.isFinite(qty) || qty <= 0) continue;
-      const [idStr, unit] = key.split(':') as [string, 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece'];
+      const [idStr, unit] = key.split(':') as [
+        string,
+        'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece' | 'amount',
+      ];
       const cat = activeCategories.find((c) => c.id === Number(idStr));
       if (!cat) continue;
       if (unit === 'half_kilo' && cat.unit !== 'kilo') continue;
       if (unit === 'quarter_kilo' && (cat.unit !== 'kilo' || !cat.quarterKiloEnabled)) continue;
       if (unit !== 'half_kilo' && unit !== 'quarter_kilo' && unit !== cat.unit) continue;
       const unitPrice =
-        unit === 'half_kilo'
-          ? getHalfKiloPrice(cat)
-          : unit === 'quarter_kilo'
-            ? getQuarterKiloPrice(cat)
-            : cat.pricePerUnit;
+        unit === 'amount'
+          ? 1
+          : unit === 'half_kilo'
+            ? getHalfKiloPrice(cat)
+            : unit === 'quarter_kilo'
+              ? getQuarterKiloPrice(cat)
+              : cat.pricePerUnit;
       lines.push({
         category: cat,
         unit,
@@ -2657,7 +2745,25 @@ function HomePage() {
         delete copyCart[key];
         return copyCart;
       }
-      return { ...current, [key]: Math.min(1000, next) };
+      return { ...current, [key]: Math.min(unit === 'amount' ? 50000 : 1000, next) };
+    });
+  };
+
+  const setAmountLine = (id: number, amount: number) => {
+    const key = `${id}:amount`;
+    setAmountErrors((prev) => {
+      if (!prev[id]) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    setCart((current) => {
+      if (!Number.isFinite(amount) || amount <= 0) {
+        const copyCart = { ...current };
+        delete copyCart[key];
+        return copyCart;
+      }
+      return { ...current, [key]: Math.min(50000, Number(amount.toFixed(2))) };
     });
   };
 
@@ -2842,7 +2948,9 @@ function HomePage() {
                                   ? category.quarterKiloEnabled
                                     ? (language === 'ar' ? 'كيلو / نصف / ربع كيلو' : 'kg / 0.5 / 0.25 kg')
                                     : (language === 'ar' ? 'كيلو / نصف كيلو' : 'kg / 0.5 kg')
-                                  : getUnitLabel(category.unit, language)}
+                                  : category.unit === 'amount'
+                                    ? t('byAmount')
+                                    : getUnitLabel(category.unit, language)}
                               </span>
                             </div>
                             <div className="absolute bottom-3 start-3 end-3 flex items-end justify-between text-white">
@@ -2853,6 +2961,14 @@ function HomePage() {
                                     <>
                                       {formatMoney(category.pricePerUnit)} / {t('kiloUnit')} · {formatMoney(getHalfKiloPrice(category))} / {t('halfKiloUnit')}
                                       {category.quarterKiloEnabled ? ` · ${formatMoney(getQuarterKiloPrice(category))} / ${t('quarterKiloUnit')}` : ''}
+                                    </>
+                                  ) : category.unit === 'amount' ? (
+                                    <>
+                                      {category.pricePerUnit > 0
+                                        ? `${language === 'ar' ? 'الحد الأدنى' : 'Min'} ${formatMoney(category.pricePerUnit)}`
+                                        : language === 'ar'
+                                          ? 'اطلب بالمبلغ الذي تريده'
+                                          : 'Order any amount in EGP'}
                                     </>
                                   ) : (
                                     <>
@@ -3016,6 +3132,128 @@ function HomePage() {
                                     );
                                   })()}
                               </div>
+                            ) : category.unit === 'amount' ? (
+                              (() => {
+                                const isAvail =
+                                  (category.availableStock !== undefined
+                                    ? category.availableStock
+                                    : category.stockQuantity) > 0;
+                                const minAmt = Math.max(1, category.pricePerUnit || 0);
+                                const currentAmt = cart[`${category.id}:amount`] || 0;
+                                const basePresets = [50, 100, 150, 200].filter((p) => p >= minAmt);
+                                const presets =
+                                  category.pricePerUnit > 200
+                                    ? [category.pricePerUnit, ...basePresets]
+                                    : basePresets.length > 0
+                                      ? basePresets
+                                      : [minAmt];
+                                const errMsg = amountErrors[category.id];
+                                return (
+                                  <div className="space-y-2.5 w-full">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span
+                                        className={`text-xs font-semibold ${
+                                          isAvail
+                                            ? 'text-emerald-700 dark:text-emerald-400'
+                                            : 'text-[hsl(3_58%_48%)]'
+                                        }`}
+                                      >
+                                        {isAvail ? t('available') : t('unavailable')}
+                                      </span>
+                                      {currentAmt > 0 && (
+                                        <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold text-primary">
+                                          <span>{formatMoney(currentAmt)}</span>
+                                          <button
+                                            type="button"
+                                            aria-label={language === 'ar' ? `إزالة ${category.name}` : `Remove ${category.name}`}
+                                            onClick={() => setAmountLine(category.id, 0)}
+                                            className="hover:text-destructive"
+                                          >
+                                            <X size={12} />
+                                          </button>
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {presets.map((preset) => {
+                                        const active = currentAmt === preset;
+                                        return (
+                                          <button
+                                            key={preset}
+                                            type="button"
+                                            disabled={!isAvail}
+                                            data-testid={`button-amount-preset-${category.id}-${preset}`}
+                                            onClick={() =>
+                                              setAmountLine(category.id, active ? 0 : preset)
+                                            }
+                                            className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
+                                              active
+                                                ? 'bg-primary text-primary-foreground shadow-xs'
+                                                : 'border border-border bg-muted/50 text-foreground hover:border-primary/40 hover:bg-muted'
+                                            }`}
+                                          >
+                                            {preset} {t('amountUnit')}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        type="number"
+                                        min={minAmt}
+                                        step="1"
+                                        disabled={!isAvail}
+                                        data-testid={`input-custom-amount-${category.id}`}
+                                        value={customAmounts[category.id] ?? ''}
+                                        onChange={(e) => {
+                                          const v = e.target.value;
+                                          setCustomAmounts((prev) => ({ ...prev, [category.id]: v }));
+                                          if (amountErrors[category.id]) {
+                                            setAmountErrors((prev) => {
+                                              const next = { ...prev };
+                                              delete next[category.id];
+                                              return next;
+                                            });
+                                          }
+                                        }}
+                                        placeholder={t('customAmountPlaceholder')}
+                                        className="w-full min-w-0 rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus:border-primary disabled:opacity-40"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={!isAvail}
+                                        data-testid={`button-set-amount-${category.id}`}
+                                        onClick={() => {
+                                          const raw = Number(
+                                            normalizeDigitsToAscii(customAmounts[category.id] || ''),
+                                          );
+                                          if (!Number.isFinite(raw) || raw < minAmt || raw > 50000) {
+                                            setAmountErrors((prev) => ({
+                                              ...prev,
+                                              [category.id]:
+                                                language === 'ar'
+                                                  ? `أدخل مبلغاً لا يقل عن ${minAmt} ج.م.`
+                                                  : `Enter at least ${minAmt} EGP`,
+                                            }));
+                                            return;
+                                          }
+                                          setAmountLine(category.id, raw);
+                                        }}
+                                        className="shrink-0 rounded-lg bg-primary px-3 py-1.5 text-xs font-bold text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        {t('setAmount')}
+                                      </button>
+                                    </div>
+                                    {errMsg && (
+                                      <p className="text-[11px] font-semibold text-destructive">
+                                        {errMsg}
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })()
                             ) : (
                               (() => {
                                 const availReg = category.availableStock !== undefined ? category.availableStock : category.stockQuantity;
@@ -3108,7 +3346,9 @@ function HomePage() {
                             <div className="min-w-0">
                               <span className="truncate block font-semibold">{line.category.name}</span>
                               <span className="text-[11px] text-muted-foreground block">
-                                {line.quantity} {getUnitLabel(line.unit, language)} · {formatMoney(line.unitPrice)}
+                                {line.unit === 'amount'
+                                  ? `${t('byAmount')} · ${formatMoney(line.lineTotal)}`
+                                  : `${line.quantity} ${getUnitLabel(line.unit, language)} · ${formatMoney(line.unitPrice)}`}
                               </span>
                             </div>
                           </div>
@@ -3281,7 +3521,7 @@ function OrderDetails({
   total: number;
   cartLines: Array<{
     category: Category;
-    unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece';
+    unit: 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece' | 'amount';
     quantity: number;
     unitPrice: number;
     lineTotal: number;
@@ -3973,7 +4213,9 @@ function OrderDetails({
                   <div className="min-w-0">
                     <p className="font-semibold text-white truncate text-xs sm:text-sm">{line.category.name}</p>
                     <p className="text-[11px] text-[hsl(39_18%_69%)]">
-                      {line.quantity} {getUnitLabel(line.unit, language)} × {formatMoney(line.unitPrice)}
+                      {line.unit === 'amount'
+                        ? t('byAmount')
+                        : `${line.quantity} ${getUnitLabel(line.unit, language)} × ${formatMoney(line.unitPrice)}`}
                     </p>
                   </div>
                 </div>
@@ -7855,6 +8097,37 @@ function StockDemandPage() {
           orders: kiloOrders,
           hasDeficit,
         };
+      } else if (cat.unit === 'amount') {
+        const regData = regularDemandMap.get(cat.id);
+        const demand = Number((regData?.total || 0).toFixed(2));
+        const orders = regData?.orders || [];
+        return {
+          category: cat,
+          isKilo: false,
+          isAmount: true,
+          kiloStock: 0,
+          kiloDemand: 0,
+          kiloBalance: 0,
+          kiloDeficit: 0,
+          kiloOrders: [] as Array<{ order: Order; quantity: number }>,
+          halfKiloStock: 0,
+          halfKiloDemand: 0,
+          halfKiloBalance: 0,
+          halfKiloDeficit: 0,
+          halfKiloOrders: [] as Array<{ order: Order; quantity: number }>,
+          quarterKiloEnabled: false,
+          quarterKiloStock: 0,
+          quarterKiloDemand: 0,
+          quarterKiloBalance: 0,
+          quarterKiloDeficit: 0,
+          quarterKiloOrders: [] as Array<{ order: Order; quantity: number }>,
+          stock: cat.stockQuantity > 0 ? 1 : 0,
+          demand,
+          balance: 0,
+          deficit: 0,
+          orders,
+          hasDeficit: false,
+        };
       } else {
         const stock = Number(cat.stockQuantity) || 0;
         const regData = regularDemandMap.get(cat.id);
@@ -7867,6 +8140,7 @@ function StockDemandPage() {
         return {
           category: cat,
           isKilo: false,
+          isAmount: false,
           kiloStock: stock,
           kiloDemand: demand,
           kiloBalance: balance,
@@ -8590,6 +8864,59 @@ function StockDemandPage() {
                     </div>
                   )}
                 </div>
+              ) : item.isAmount ? (
+                /* Amount-only section (no stock tracked) */
+                <div className="mt-4 rounded-2xl border border-border bg-muted/20 p-4">
+                  <div className="grid grid-cols-2 gap-2 text-center">
+                    <div className="rounded-xl bg-background p-3 border border-border/60">
+                      <span className="text-[10px] font-bold uppercase text-muted-foreground block">
+                        {t('byAmount')}
+                      </span>
+                      <span
+                        className={`mt-1 font-display text-lg font-bold block ${
+                          item.stock > 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-destructive'
+                        }`}
+                      >
+                        {item.stock > 0 ? t('available') : t('unavailable')}
+                      </span>
+                    </div>
+                    <div className="rounded-xl bg-background p-3 border border-border/60">
+                      <span className="text-[10px] font-bold uppercase text-muted-foreground block">
+                        {t('activeDemand')}
+                      </span>
+                      <span className="mt-1 font-display text-2xl font-bold text-primary block">
+                        {money.format(item.demand)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="mt-4 flex items-center justify-between gap-2 border-t border-border/40 pt-3">
+                    <button
+                      type="button"
+                      data-testid={`button-drilldown-regular-${item.category.id}`}
+                      onClick={() =>
+                        setDrillDownTarget({
+                          categoryName: item.category.name,
+                          unit: item.category.unit,
+                          orders: item.orders,
+                        })
+                      }
+                      disabled={item.orders.length === 0}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-bold text-foreground hover:bg-muted disabled:opacity-40 shadow-2xs transition-colors"
+                    >
+                      <ClipboardList size={13} className="text-muted-foreground" />
+                      <span>
+                        {language === 'ar'
+                          ? `عرض ${item.orders.length} طلب`
+                          : `View ${item.orders.length} orders`}
+                      </span>
+                    </button>
+                    <span className="text-[11px] font-semibold text-muted-foreground">
+                      {t('noStockTracked')}
+                    </span>
+                  </div>
+                </div>
               ) : (
                 /* Box / Piece non-kilo section */
                 <div className="mt-4 rounded-2xl border border-border bg-muted/20 p-4">
@@ -8976,10 +9303,15 @@ function CategoriesPage() {
       setCategoryError(language === 'ar' ? 'اسم الصنف مطلوب' : 'Category name is required');
       return;
     }
-    const pricePerUnit = parseNonNeg(form.price, -1);
-    const stockQuantity = parseNonNeg(form.stock, -1);
-    const lowStockThreshold = parseNonNeg(form.threshold, 5);
     const isKilo = form.unit === 'kilo';
+    const isAmount = form.unit === 'amount';
+    const pricePerUnit = isAmount ? parseNonNeg(form.price, 0) : parseNonNeg(form.price, -1);
+    const stockQuantity = isAmount
+      ? form.stock === '0'
+        ? 0
+        : 1
+      : parseNonNeg(form.stock, -1);
+    const lowStockThreshold = isAmount ? 0 : parseNonNeg(form.threshold, 5);
     const halfKiloPrice = isKilo && form.halfKiloPrice.trim() ? parseNonNeg(form.halfKiloPrice, -1) : null;
     const halfKiloStock = isKilo ? parseNonNeg(form.halfKiloStock, 0) : 0;
     const halfKiloThreshold = isKilo ? parseNonNeg(form.halfKiloThreshold, 5) : 5;
@@ -9018,7 +9350,7 @@ function CategoriesPage() {
 
     const data = {
       name: trimmedName,
-      unit: form.unit as 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece',
+      unit: form.unit as 'kilo' | 'half_kilo' | 'quarter_kilo' | 'box' | 'piece' | 'amount',
       pricePerUnit,
       stockQuantity,
       lowStockThreshold,
@@ -9120,15 +9452,16 @@ function CategoriesPage() {
         <div className="mt-8 grid gap-4 md:grid-cols-2">
           {categories.map((category) => {
             const isKilo = category.unit === 'kilo';
+            const isAmount = category.unit === 'amount';
             const quarterEnabled = isKilo && Boolean(category.quarterKiloEnabled);
-            const lowKilo = category.stockQuantity <= (category.lowStockThreshold || 0);
+            const lowKilo = !isAmount && category.stockQuantity <= (category.lowStockThreshold || 0);
             const halfStock = category.halfKiloStock ?? 0;
             const halfThreshold = category.halfKiloThreshold ?? 5;
             const lowHalf = halfStock <= halfThreshold;
             const quarterStock = category.quarterKiloStock ?? 0;
             const quarterThreshold = category.quarterKiloThreshold ?? 5;
             const lowQuarter = quarterEnabled && quarterStock <= quarterThreshold;
-            const low = isKilo ? (lowKilo || lowHalf || lowQuarter) : lowKilo;
+            const low = isAmount ? false : isKilo ? (lowKilo || lowHalf || lowQuarter) : lowKilo;
 
             return (
               <div key={category.id} data-testid={`card-inventory-${category.id}`} className="rounded-2xl border border-border bg-card p-5">
@@ -9163,7 +9496,9 @@ function CategoriesPage() {
                       <p className="mt-1 text-xs text-muted-foreground">
                         {isKilo
                           ? `${money.format(category.pricePerUnit)} / ${t('kiloUnit')} · ${money.format(getHalfKiloPrice(category))} / ${t('halfKiloUnit')}${quarterEnabled ? ` · ${money.format(getQuarterKiloPrice(category))} / ${t('quarterKiloUnit')}` : ''}`
-                          : `${money.format(category.pricePerUnit)} / ${getUnitLabel(category.unit, language)}`}
+                          : isAmount
+                            ? `${t('byAmount')}${category.pricePerUnit > 0 ? ` · ${language === 'ar' ? 'الحد الأدنى' : 'Min'} ${money.format(category.pricePerUnit)}` : ''}`
+                            : `${money.format(category.pricePerUnit)} / ${getUnitLabel(category.unit, language)}`}
                       </p>
                     </div>
                   </div>
@@ -9231,6 +9566,60 @@ function CategoriesPage() {
                         </p>
                       </div>
                     )}
+                  </div>
+                ) : isAmount ? (
+                  <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-muted/40 p-3.5 border border-border/50">
+                    <div>
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${
+                          category.stockQuantity > 0
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                            : 'bg-destructive/15 text-destructive'
+                        }`}
+                      >
+                        {category.stockQuantity > 0 ? t('available') : t('unavailable')}
+                      </span>
+                      <p className="mt-1.5 text-[11px] font-semibold text-muted-foreground">
+                        {t('noStockTracked')}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`button-toggle-amount-avail-${category.id}`}
+                      onClick={() =>
+                        updateCategory.mutate(
+                          {
+                            categoryId: category.id,
+                            data: { stockQuantity: category.stockQuantity > 0 ? 0 : 1 },
+                          },
+                          {
+                            onSuccess: () => {
+                              queryClient.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
+                              queryClient.invalidateQueries({ queryKey: getGetDashboardSummaryQueryKey() });
+                            },
+                            onError: (err) => {
+                              alert(
+                                extractCleanApiError(
+                                  err,
+                                  language === 'ar'
+                                    ? 'تعذر تحديث حالة الصنف.'
+                                    : 'Failed to update availability.',
+                                ),
+                              );
+                            },
+                          },
+                        )
+                      }
+                      className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-bold text-foreground hover:bg-muted transition-colors"
+                    >
+                      {category.stockQuantity > 0
+                        ? language === 'ar'
+                          ? 'تعيين كغير متاح'
+                          : 'Mark Unavailable'
+                        : language === 'ar'
+                          ? 'تعيين كمتاح'
+                          : 'Mark Available'}
+                    </button>
                   </div>
                 ) : (
                   <div className="mt-7 flex items-end justify-between">
@@ -9514,12 +9903,26 @@ function CategoryModal({
             <select
               data-testid="select-category-unit"
               value={form.unit}
-              onChange={(e) => update('unit', e.target.value)}
+              onChange={(e) => {
+                const nextUnit = e.target.value;
+                if (nextUnit === 'amount') {
+                  setForm({
+                    ...form,
+                    unit: nextUnit,
+                    stock: form.stock === '0' ? '0' : '1',
+                    price: form.price || '0',
+                    threshold: '0',
+                  });
+                } else {
+                  update('unit', nextUnit);
+                }
+              }}
               className="mt-2 w-full rounded-xl border border-input bg-background px-4 py-3 font-normal outline-none"
             >
               <option value="kilo">{language === 'ar' ? 'كيلو ونصف كيلو (مخزون منفصل لكل منهما)' : 'Kilo & Half-Kilo (Separated Stocks)'}</option>
               <option value="box">{t('box')}</option>
               <option value="piece">{t('piece')}</option>
+              <option value="amount">{t('byAmountOption')}</option>
             </select>
           </label>
 
@@ -9677,6 +10080,42 @@ function CategoryModal({
                   </div>
                 )}
               </div>
+            </div>
+          ) : form.unit === 'amount' ? (
+            <div className="space-y-3 rounded-2xl border border-primary/30 bg-primary/5 p-4">
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-wider text-primary">
+                    {t('availableForOrder')}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    {t('noStockTracked')}
+                  </p>
+                </div>
+                <input
+                  data-testid="checkbox-category-amount-available"
+                  type="checkbox"
+                  checked={form.stock !== '0'}
+                  onChange={(e) => update('stock', e.target.checked ? '1' : '0')}
+                  className="size-4 rounded border-border accent-primary cursor-pointer"
+                />
+              </label>
+
+              <label className="block text-xs font-bold border-t border-primary/20 pt-3">
+                {t('minAmountLabel')}
+                <input
+                  data-testid="input-category-min-amount"
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={form.price}
+                  onChange={(e) => update('price', e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-xs font-normal outline-none focus:border-primary"
+                />
+                <span className="mt-1 block text-[11px] font-normal text-muted-foreground">
+                  {t('minAmountHint')}
+                </span>
+              </label>
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -9861,6 +10300,7 @@ function AnalyticsPage() {
     if (unit === 'kilo') return language === 'ar' ? 'كجم' : '1 kg';
     if (unit === 'box') return language === 'ar' ? 'علبة' : 'Box';
     if (unit === 'piece') return language === 'ar' ? 'قطعة' : 'Pc';
+    if (unit === 'amount') return language === 'ar' ? 'ج.م.' : 'EGP';
     return unit || '';
   };
 
@@ -10203,6 +10643,10 @@ function AnalyticsPage() {
                               ) : item.unit === 'box' ? (
                                 <div className="font-mono text-sm font-bold text-foreground">
                                   {item.boxesSold || item.quantity} <span className="text-xs font-normal text-muted-foreground">{language === 'ar' ? 'علبة' : 'boxes'}</span>
+                                </div>
+                              ) : item.unit === 'amount' ? (
+                                <div className="font-mono text-sm font-bold text-foreground">
+                                  {money.format(item.revenue)} <span className="text-xs font-normal text-muted-foreground">{language === 'ar' ? 'بالمبلغ' : 'by amount'}</span>
                                 </div>
                               ) : (
                                 <div className="font-mono text-sm font-bold text-foreground">

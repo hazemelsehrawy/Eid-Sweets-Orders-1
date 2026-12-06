@@ -1572,4 +1572,81 @@ describe("Collected Order Override Password Protection", () => {
     expect(catAnalytics.quarterKilosSold).toBe(3);
     expect(catAnalytics.totalWeightKg).toBe(0.75);
   });
+
+  it("By-Amount unit: validates min amount & availability toggle, computes exact EGP price, and never tracks or deducts stock", async () => {
+    const ownerToken = createSessionToken(1);
+
+    // 1. Create a By-Amount category (min 50 EGP, stockQuantity: 1 = available)
+    const createAmountCat = await request(app)
+      .post("/categories")
+      .set("x-staff-session", ownerToken)
+      .send({
+        name: "بسبوسة مشكلة بالمبلغ",
+        unit: "amount",
+        pricePerUnit: 50,
+        stockQuantity: 1,
+        lowStockThreshold: 0,
+      });
+    expect(createAmountCat.status).toBe(201);
+    const amountCatId = createAmountCat.body.id;
+
+    // 2. Reject amount below configured minimum (50 EGP)
+    const tooLowRes = await request(app).post("/orders").send({
+      customerName: "عميل مبلغ أقل",
+      phoneNumber: "01077771111",
+      pickupDate: "2026-04-20",
+      pickupTime: "12:00",
+      items: [{ categoryId: amountCatId, quantity: 20, unit: "amount" }],
+      createdBy: "guest",
+    });
+    expect(tooLowRes.status).toBe(409);
+
+    // 3. Accept valid 100 EGP order & confirm totalPrice === 100 and availableStock stays 1
+    const validRes = await request(app).post("/orders").send({
+      customerName: "عميل 100 جنيه",
+      phoneNumber: "01077772222",
+      pickupDate: "2026-04-20",
+      pickupTime: "13:00",
+      items: [{ categoryId: amountCatId, quantity: 100, unit: "amount" }],
+      createdBy: "guest",
+    });
+    expect(validRes.status).toBe(201);
+    expect(validRes.body.totalPrice).toBe(100);
+    expect(validRes.body.items[0].unit).toBe("amount");
+    expect(validRes.body.items[0].subtotal).toBe(100);
+
+    // Place another large order (1500 EGP) -> must NOT be blocked by stockQuantity = 1!
+    const largeRes = await request(app).post("/orders").send({
+      customerName: "عميل 1500 جنيه",
+      phoneNumber: "01077773333",
+      pickupDate: "2026-04-20",
+      pickupTime: "14:00",
+      items: [{ categoryId: amountCatId, quantity: 1500, unit: "amount" }],
+      createdBy: "guest",
+    });
+    expect(largeRes.status).toBe(201);
+    expect(largeRes.body.totalPrice).toBe(1500);
+
+    const catsRes = await request(app).get("/categories");
+    const catAfterOrders = catsRes.body.find((c: any) => c.id === amountCatId);
+    expect(catAfterOrders.availableStock).toBe(1);
+
+    // 4. Mark unavailable (stockQuantity: 0) -> rejects new orders
+    const disableRes = await request(app)
+      .patch(`/categories/${amountCatId}`)
+      .set("x-staff-session", ownerToken)
+      .send({ stockQuantity: 0 });
+    expect(disableRes.status).toBe(200);
+    expect(disableRes.body.availableStock).toBe(0);
+
+    const unavailRes = await request(app).post("/orders").send({
+      customerName: "عميل غير متاح",
+      phoneNumber: "01077774444",
+      pickupDate: "2026-04-20",
+      pickupTime: "15:00",
+      items: [{ categoryId: amountCatId, quantity: 100, unit: "amount" }],
+      createdBy: "guest",
+    });
+    expect(unavailRes.status).toBe(409);
+  });
 });

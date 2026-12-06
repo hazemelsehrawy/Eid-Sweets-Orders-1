@@ -428,4 +428,15 @@ describe("quarter_kilo cart & pricing helpers", () => {
     expect(getQuarterKiloPrice({ pricePerUnit: 250, quarterKiloPrice: undefined })).toBe(62.5);
     expect(getQuarterKiloPrice({ pricePerUnit: 275, quarterKiloPrice: 0 })).toBe(68.75);
   });
+
+  it("sanitizes by-amount cart entries up to 50000 while keeping 1000 cap on weight/box units", () => {
+    const cleaned = sanitizeCart({
+      "7:amount": 1500,
+      "8:amount": 60000, // exceeds 50000 max
+      "1:kilo": 1500, // exceeds 1000 max for kilo
+    });
+    expect(cleaned).toEqual({
+      "7:amount": 1500,
+    });
+  });
 });

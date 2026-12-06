@@ -17,6 +17,7 @@ const unitLabels: Record<string, string> = {
   half_kilo: 'نصف كيلو',
   quarter_kilo: 'ربع كيلو',
   piece: 'قطعة',
+  amount: 'ج.م.',
 };
 
 const paymentMethodLabels: Record<string, string> = {

@@ -324,7 +324,8 @@ const toOrderItem = (
       | "half_kilo"
       | "quarter_kilo"
       | "box"
-      | "piece",
+      | "piece"
+      | "amount",
     quantity: numberValue(row.quantity),
     subtotal: numberValue(row.subtotal),
   };
@@ -409,7 +410,7 @@ const HardenedImageUrlSchema = z
 
 const HardenedCreateCategoryBody = CreateCategoryBody.extend({
   name: z.string().trim().min(1, "اسم الصنف مطلوب").max(120),
-  unit: z.enum(["kilo", "half_kilo", "quarter_kilo", "box", "piece"]),
+  unit: z.enum(["kilo", "half_kilo", "quarter_kilo", "box", "piece", "amount"]),
   pricePerUnit: z.number().finite().min(0).max(999999),
   stockQuantity: z.number().finite().min(0).max(999999),
   lowStockThreshold: z.number().finite().min(0).max(999999).optional(),
@@ -425,7 +426,7 @@ const HardenedCreateCategoryBody = CreateCategoryBody.extend({
 
 const HardenedUpdateCategoryBody = UpdateCategoryBody.extend({
   name: z.string().trim().min(1, "اسم الصنف مطلوب").max(120).optional(),
-  unit: z.enum(["kilo", "half_kilo", "quarter_kilo", "box", "piece"]).optional(),
+  unit: z.enum(["kilo", "half_kilo", "quarter_kilo", "box", "piece", "amount"]).optional(),
   pricePerUnit: z.number().finite().min(0).max(999999).optional(),
   stockQuantity: z.number().finite().min(0).max(999999).optional(),
   lowStockThreshold: z.number().finite().min(0).max(999999).optional(),
@@ -494,11 +495,15 @@ const HardenedCreateOrderBody = CreateOrderBody.extend({
   paymentStatus: z.enum(["unpaid", "partially_paid", "paid"]).optional(),
   items: z
     .array(
-      z.object({
-        categoryId: z.number().int().positive(),
-        quantity: z.number().finite().min(0.25).max(1000),
-        unit: z.enum(["kilo", "half_kilo", "quarter_kilo", "box", "piece"]).optional(),
-      }),
+      z
+        .object({
+          categoryId: z.number().int().positive(),
+          quantity: z.number().finite().min(0.25).max(50000),
+          unit: z.enum(["kilo", "half_kilo", "quarter_kilo", "box", "piece", "amount"]).optional(),
+        })
+        .refine((item) => item.unit === "amount" || item.quantity <= 1000, {
+          message: "الكمية المطلوبة تتجاوز الحد الأقصى المسموح (1000)",
+        }),
     )
     .min(1)
     .max(50),
@@ -1464,6 +1469,17 @@ router.get("/categories", async (req, res, next) => {
     const fallbackMapped = fallbackCategories
       .filter((c) => c.isActive)
       .map((c) => {
+        if (c.unit === "amount") {
+          return {
+            ...c,
+            reservedStock: 0,
+            reservedHalfKiloStock: 0,
+            reservedQuarterKiloStock: 0,
+            availableStock: c.stockQuantity > 0 ? 1 : 0,
+            availableHalfKiloStock: 0,
+            availableQuarterKiloStock: 0,
+          };
+        }
         const resMap = activeReservations.get(c.id);
         const reservedStock = resMap?.regular ?? 0;
         const reservedHalfKiloStock = resMap?.halfKilo ?? 0;
@@ -1551,6 +1567,12 @@ router.post("/categories", ...requireOperationalPermission("inventory"), async (
       quarterKiloThreshold: input.quarterKiloThreshold ?? 5,
       imageUrl,
       isActive: true,
+      availableStock: input.unit === "amount" ? (input.stockQuantity > 0 ? 1 : 0) : input.stockQuantity,
+      reservedStock: 0,
+      availableHalfKiloStock: input.halfKiloStock ?? 0,
+      reservedHalfKiloStock: 0,
+      availableQuarterKiloStock: input.quarterKiloStock ?? 0,
+      reservedQuarterKiloStock: 0,
     };
     fallbackCategories.push(newCat);
     res.status(201).json(newCat);
@@ -1659,6 +1681,14 @@ router.patch("/categories/:categoryId", ...requireOperationalPermission("invento
     }
     if (quarterKiloStockDelta !== undefined) {
       cat.quarterKiloStock = Math.max(0, Number(((cat.quarterKiloStock ?? 0) + quarterKiloStockDelta).toFixed(2)));
+    }
+    if (cat.unit === "amount") {
+      cat.reservedStock = 0;
+      cat.availableStock = cat.stockQuantity > 0 ? 1 : 0;
+    } else {
+      const memRes = (await getActiveReservations(undefined, [categoryId])).get(categoryId);
+      cat.reservedStock = memRes?.regular ?? 0;
+      cat.availableStock = Math.max(0, Number((cat.stockQuantity - cat.reservedStock).toFixed(2)));
     }
     res.json(cat);
   } catch (error) {
@@ -2253,11 +2283,11 @@ router.post("/orders", async (req, res, next) => {
           // Pre-fetch all categories to map IDs cleanly
           const allCategories = await tx.select().from(categoriesTable);
 
-          // Validate catalog items (active status, unit compatibility, discrete integer qty)
+          // Validate catalog items (active status, unit compatibility, discrete integer qty, amount rules)
           const resolvedItems: Array<{
             categoryId: number;
             quantity: number;
-            effectiveUnit: "kilo" | "half_kilo" | "quarter_kilo" | "box" | "piece";
+            effectiveUnit: "kilo" | "half_kilo" | "quarter_kilo" | "box" | "piece" | "amount";
           }> = [];
           for (const item of input.items) {
             const matched = allCategories.find((c) => c.id === item.categoryId);
@@ -2270,7 +2300,11 @@ router.post("/orders", async (req, res, next) => {
               | "half_kilo"
               | "quarter_kilo"
               | "box"
-              | "piece";
+              | "piece"
+              | "amount";
+            if (effectiveUnit !== "amount" && item.quantity > 1000) {
+              throw new OrderValidationError(`الكمية المطلوبة للصنف ${matched.name} تتجاوز الحد الأقصى المسموح`);
+            }
             if (effectiveUnit === "half_kilo" && matched.unit !== "kilo" && matched.unit !== "half_kilo") {
               throw new OrderValidationError(`الصنف ${matched.name} لا يدعم وحدة نصف كيلو`);
             }
@@ -2290,6 +2324,15 @@ router.post("/orders", async (req, res, next) => {
             }
             if ((effectiveUnit === "box" || effectiveUnit === "piece") && !Number.isInteger(item.quantity)) {
               throw new OrderValidationError(`الكمية للصنف ${matched.name} يجب أن تكون عدداً صحيحاً`);
+            }
+            if (effectiveUnit === "amount") {
+              if (numberValue(matched.stockQuantity) <= 0) {
+                throw new InsufficientStockError(`عذراً، الصنف "${matched.name}" غير متاح حالياً.`);
+              }
+              const minAmount = Math.max(1, numberValue(matched.pricePerUnit));
+              if (item.quantity < minAmount) {
+                throw new OrderValidationError(`الحد الأدنى لطلب "${matched.name}" هو ${minAmount} ج.م.`);
+              }
             }
             resolvedItems.push({ categoryId: item.categoryId, quantity: item.quantity, effectiveUnit });
           }
@@ -2316,7 +2359,9 @@ router.post("/orders", async (req, res, next) => {
 
           for (const item of resolvedItems) {
             const category = categoryMap.get(item.categoryId)!;
-            if (item.effectiveUnit === "half_kilo" && category.unit === "kilo") {
+            if (item.effectiveUnit === "amount" || category.unit === "amount") {
+              continue;
+            } else if (item.effectiveUnit === "half_kilo" && category.unit === "kilo") {
               halfKiloQtyByCat.set(item.categoryId, (halfKiloQtyByCat.get(item.categoryId) || 0) + item.quantity);
             } else if (item.effectiveUnit === "quarter_kilo" && category.unit === "kilo") {
               quarterKiloQtyByCat.set(
@@ -2367,7 +2412,9 @@ router.post("/orders", async (req, res, next) => {
             const category = categoryMap.get(item.categoryId)!;
             const itemUnit = item.effectiveUnit;
             let unitPrice = numberValue(category.pricePerUnit);
-            if (itemUnit === "half_kilo" && category.unit === "kilo") {
+            if (itemUnit === "amount") {
+              unitPrice = 1;
+            } else if (itemUnit === "half_kilo" && category.unit === "kilo") {
               unitPrice =
                 category.halfKiloPrice !== null && category.halfKiloPrice !== undefined && Number(category.halfKiloPrice) > 0
                   ? numberValue(category.halfKiloPrice)
@@ -2462,6 +2509,9 @@ router.post("/orders", async (req, res, next) => {
           if (isDirectDelivered) {
             for (const item of preparedItems) {
               const cat = categoryMap.get(item.categoryId);
+              if (item.unit === "amount" || cat?.unit === "amount") {
+                continue;
+              }
               if (item.unit === "half_kilo" && cat?.unit !== "half_kilo") {
                 await tx
                   .update(categoriesTable)
@@ -2516,6 +2566,10 @@ router.post("/orders", async (req, res, next) => {
         return;
       }
       const effectiveUnit = item.unit || cat.unit;
+      if (effectiveUnit !== "amount" && item.quantity > 1000) {
+        res.status(409).json({ error: `الكمية المطلوبة للصنف ${cat.name} تتجاوز الحد الأقصى المسموح` });
+        return;
+      }
       if (effectiveUnit === "half_kilo" && cat.unit !== "kilo" && cat.unit !== "half_kilo") {
         res.status(409).json({ error: `الصنف ${cat.name} لا يدعم وحدة نصف كيلو` });
         return;
@@ -2540,6 +2594,17 @@ router.post("/orders", async (req, res, next) => {
         res.status(409).json({ error: `الكمية للصنف ${cat.name} يجب أن تكون عدداً صحيحاً` });
         return;
       }
+      if (effectiveUnit === "amount") {
+        if (cat.stockQuantity <= 0) {
+          res.status(409).json({ error: `عذراً، الصنف "${cat.name}" غير متاح حالياً.` });
+          return;
+        }
+        const minAmount = Math.max(1, cat.pricePerUnit);
+        if (item.quantity < minAmount) {
+          res.status(409).json({ error: `الحد الأدنى لطلب "${cat.name}" هو ${minAmount} ج.م.` });
+          return;
+        }
+      }
     }
 
     const memReservations = await getActiveReservations();
@@ -2549,7 +2614,9 @@ router.post("/orders", async (req, res, next) => {
     for (const item of input.items) {
       const cat = fallbackCategories.find((c) => c.id === item.categoryId)!;
       const effectiveUnit = item.unit || cat.unit;
-      if (effectiveUnit === "half_kilo" && cat.unit === "kilo") {
+      if (effectiveUnit === "amount" || cat.unit === "amount") {
+        continue;
+      } else if (effectiveUnit === "half_kilo" && cat.unit === "kilo") {
         memHalfByCat.set(item.categoryId, (memHalfByCat.get(item.categoryId) || 0) + item.quantity);
       } else if (effectiveUnit === "quarter_kilo" && cat.unit === "kilo") {
         memQuarterByCat.set(item.categoryId, (memQuarterByCat.get(item.categoryId) || 0) + item.quantity);
@@ -2590,7 +2657,9 @@ router.post("/orders", async (req, res, next) => {
       const cat = fallbackCategories.find((c) => c.id === item.categoryId)!;
       const itemUnit = item.unit || cat.unit;
       let price = cat.pricePerUnit;
-      if (itemUnit === "half_kilo" && cat.unit === "kilo") {
+      if (itemUnit === "amount") {
+        price = 1;
+      } else if (itemUnit === "half_kilo" && cat.unit === "kilo") {
         price = cat.halfKiloPrice || Number((price / 2).toFixed(2));
       } else if (itemUnit === "quarter_kilo" && cat.unit === "kilo") {
         price =
@@ -3007,6 +3076,7 @@ router.post("/orders/bulk-status", ...requireOperationalPermission("orders"), as
             const order = orderMap.get(item.orderId);
             if (!order) continue;
             const cat = touchedCatMap.get(item.categoryId);
+            if (item.unit === "amount" || cat?.unit === "amount") continue;
             const isHalfKiloBucket = item.unit === "half_kilo" && cat?.unit !== "half_kilo";
             const isQuarterKiloBucket = item.unit === "quarter_kilo" && cat?.unit !== "quarter_kilo";
             const qty = numberValue(item.quantity);
@@ -3481,6 +3551,7 @@ router.patch("/orders/:orderId", ...requireOperationalPermission("orders"), asyn
             for (const item of items) {
               const qty = numberValue(item.quantity);
               const cat = lockedCatMap.get(item.categoryId);
+              if (item.unit === "amount" || cat?.unit === "amount") continue;
               if (item.unit === "half_kilo" && cat?.unit !== "half_kilo") {
                 halfKiloQtyByCat.set(item.categoryId, (halfKiloQtyByCat.get(item.categoryId) || 0) + qty);
               } else if (item.unit === "quarter_kilo" && cat?.unit !== "quarter_kilo") {
@@ -3569,6 +3640,7 @@ router.patch("/orders/:orderId", ...requireOperationalPermission("orders"), asyn
             for (const item of items) {
               const qty = numberValue(item.quantity);
               const cat = lockedCatMap.get(item.categoryId);
+              if (item.unit === "amount" || cat?.unit === "amount") continue;
               if (item.unit === "half_kilo" && cat?.unit !== "half_kilo") {
                 halfKiloQtyByCat.set(item.categoryId, (halfKiloQtyByCat.get(item.categoryId) || 0) + qty);
               } else if (item.unit === "quarter_kilo" && cat?.unit !== "quarter_kilo") {
@@ -3625,6 +3697,7 @@ router.patch("/orders/:orderId", ...requireOperationalPermission("orders"), asyn
             for (const item of items) {
               const qty = numberValue(item.quantity);
               const cat = revertCatMap.get(item.categoryId);
+              if (item.unit === "amount" || cat?.unit === "amount") continue;
               if (item.unit === "half_kilo" && cat?.unit !== "half_kilo") {
                 revertHalfByCat.set(item.categoryId, (revertHalfByCat.get(item.categoryId) || 0) + qty);
               } else if (item.unit === "quarter_kilo" && cat?.unit !== "quarter_kilo") {
